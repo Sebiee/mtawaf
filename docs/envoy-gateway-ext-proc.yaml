@@ -1,0 +1,70 @@
+# Generic Envoy Gateway configuration for mtawaf ext-proc
+# 1. Order Coraza WASM before ext_proc in EnvoyProxy
+# 2. Attach mtawaf ext-proc via EnvoyExtensionPolicy (with failOpen: true)
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: edge-proxy-config
+  namespace: envoy-gateway-system
+spec:
+  filterOrder:
+    - name: envoy.filters.http.wasm
+      before: envoy.filters.http.ext_proc
+---
+# The client's TLS fingerprint for mtawaf's entity keys (Envoy computes JA4 only with
+# fingerprints: [JA4]); "set" overwrites any copy the client sent.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: public-gateway
+  namespace: envoy-gateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: public-gateway
+  tls:
+    fingerprints: [JA4]
+  headers:
+    earlyRequestHeaders:
+      set:
+        - name: x-tls-ja4
+          value: "%TLS_JA4_FINGERPRINT%"
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: mtawaf-ext-proc
+  namespace: envoy-gateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: public-gateway
+  extProc:
+    - backendRefs:
+        - name: mtawaf
+          namespace: mtawaf-system
+          port: 9090
+      failOpen: true
+      # Set shadowMode: false so mtawaf can inject X-Risk-Action: step_up_mfa
+      # (control which tiers block vs alert via policy.enforce_tiers in mtawaf).
+      shadowMode: false
+      messageTimeout: 50ms
+      processingMode:
+        request:
+          body: Buffered
+          attributes:
+            - source.address
+        response:
+          attributes:
+            - response.total_size
+            # A request Coraza answers itself reaches mtawaf only as a response:
+            # these let mtawaf record it against its client (upstream_block_statuses).
+            - request.method
+            - request.host
+            - request.path
+            - request.useragent
+            - request.id
+            - source.address

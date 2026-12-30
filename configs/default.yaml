@@ -1,0 +1,88 @@
+# Default generic mtawaf configuration.
+# Copy and customize for your deployment; keep all thresholds calibrated in shadow_mode first.
+
+shadow_mode: false
+state_db_path: ":memory:"
+
+# Trusted internal networks (CIDRs) that should never be auto-blocked by burst/UEBA rules
+internal_cidrs:
+  - "10.0.0.0/8"
+  - "172.16.0.0/12"
+  - "192.168.0.0/16"
+
+# Optional GeoIP2 MMDB paths (leave null to use static/offline geo resolver)
+geo:
+  city_mmdb: null
+  asn_mmdb: null
+  vpn_datacenter_asns:
+    - 13335   # Cloudflare
+    - 16509   # Amazon AWS
+    - 15169   # Google Cloud
+    - 8075    # Microsoft Azure
+    - 14061   # DigitalOcean
+    - 24940   # Hetzner
+    - 16276   # OVH
+    - 20473   # Vultr
+    - 9009    # M247 (common VPN exit)
+    - 212238  # Datacamp (common VPN exit)
+
+# Engine 1: Coraza PL2-4 Disambiguator & Burst Abuse
+crs_abuse:
+  crs_block_threshold: 0.72
+  crs_alert_threshold: 0.45
+  burst_window_short_sec: 60.0
+  burst_window_long_sec: 600.0
+  fuzz_404_threshold: 18
+  fuzz_404_ratio: 0.75
+  idor_distinct_ids_threshold: 15
+  stuffing_401_threshold: 10
+  stuffing_distributed_actors: 5
+  low_crs_accum_count: 4
+  low_crs_accum_sum: 8
+  login_route_patterns:
+    - "/login"
+    - "/signin"
+    - "/auth"
+    - "/oauth"
+    - "/session"
+    - "/token"
+
+# Engine 2: Account / Session / Client UEBA
+ueba:
+  impossible_travel_kmh: 900.0
+  impossible_travel_min_km: 300.0
+  impossible_travel_max_dt_sec: 43200.0
+  min_actor_events_for_workflow: 25
+  workflow_surprisal_threshold: 5.0
+  exfil_min_bytes: 1048576          # 1 MiB
+  exfil_ratio_threshold: 10.0       # 10x actor/route median
+  exfil_zscore_threshold: 4.5
+  sensitive_route_patterns:
+    - "/export"
+    - "/dump"
+    - "/backup"
+    - "/admin"
+    - "/api-keys"
+    - "/tokens"
+    - "/users/all"
+    - "/billing"
+    - "/audit"
+    - "/download"
+
+# Engine 3: Selective Byte/Char Payload ML
+payload_ml:
+  enabled: true
+  onnx_model_path: null
+  block_threshold: 0.88
+  alert_threshold: 0.62
+  max_leaf_length: 131072
+
+# Policy Combiner
+policy:
+  block_score_threshold: 0.85
+  throttle_score_threshold: 0.68
+  step_up_score_threshold: 0.52
+  alert_score_threshold: 0.38
+  watch_score_threshold: 0.22
+  # Single-signal UEBA anomalies default to alert/step_up, never blind HTTP 403 block
+  allow_single_ueba_block: false

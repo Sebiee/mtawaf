@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mtawaf
+  namespace: mtawaf-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: mtawaf
+          args:
+            - "shadow"
+            - "--config"
+            - "/etc/mtawaf/config.yaml"
+            - "--url"
+            - "http://victorialogs.cluster-monitoring.svc:9428"
+            - "--metrics-host"
+            - "0.0.0.0"
+            - "--metrics-port"
+            - "8085"

@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mtawaf
+  namespace: mtawaf-system
+  labels:
+    app.kubernetes.io/name: mtawaf
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mtawaf
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mtawaf
+    spec:
+      serviceAccountName: mtawaf
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mtawaf
+          image: ghcr.io/sebiee/mtawaf:0.8.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "ext-proc"
+            - "--config"
+            - "/etc/mtawaf/config.yaml"
+          ports:
+            - name: grpc
+              containerPort: 9090
+              protocol: TCP
+            - name: metrics
+              containerPort: 8085
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1000m"
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/mtawaf
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/mtawaf
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: mtawaf-config
+        - name: state
+          persistentVolumeClaim:
+            claimName: mtawaf-state
+        - name: tmp
+          emptyDir: {}

@@ -1,0 +1,26 @@
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: mtawaf-ext-proc
+  namespace: envoy-gateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: public-gateway
+  extProc:
+    - backendRefs:
+        - name: mtawaf
+          namespace: mtawaf-system
+          port: 9090
+      failOpen: true
+      shadowMode: false
+      messageTimeout: 50ms
+      processingMode:
+        request:
+          body: Buffered
+          attributes:
+            - source.address
+        response:
+          attributes:
+            - response.total_size

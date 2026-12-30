@@ -1,0 +1,82 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mtawaf"
+version = "0.8.0"
+description = "More Than A WAF: Coraza/Envoy companion combining CRS PL2-4 ML disambiguation, burst abuse detection, selective byte-level payload ML, and account/JA4 UEBA"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+keywords = ["waf", "coraza", "envoy", "ext-proc", "ueba", "security", "onnx", "kubernetes"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: System Administrators",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Internet :: WWW/HTTP",
+]
+dependencies = [
+    "numpy>=1.24.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+runtime = [
+    "onnxruntime>=1.18.0",
+    "grpcio>=1.64.0",
+    "protobuf>=4.25.0",
+    "maxminddb>=2.6.0",
+    "orjson>=3.10.0",
+]
+ext-proc = [
+    "grpcio>=1.64.0",
+    "protobuf>=4.25.0",
+]
+geo = [
+    "maxminddb>=2.6.0",
+    "geoip2>=4.8.0",
+]
+fast = [
+    "orjson>=3.10.0",
+]
+train = [
+    "torch>=2.2.0",
+    "onnx>=1.16.0",
+    "onnxscript>=0.1.0",
+    "onnxruntime>=1.18.0",
+    "lightgbm>=4.0.0",
+    "scikit-learn>=1.3.0",
+]
+ml = [
+    "lightgbm>=4.0.0",
+    "scikit-learn>=1.3.0",
+    "onnxruntime>=1.18.0",
+    "onnxmltools>=1.12.0",
+    "torch>=2.2.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Sebiee/mtawaf"
+Repository = "https://github.com/Sebiee/mtawaf"
+Issues = "https://github.com/Sebiee/mtawaf/issues"
+
+[project.scripts]
+mtawaf = "mtawaf.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mtawaf"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

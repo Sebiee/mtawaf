@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mtawaf-config
+  namespace: mtawaf-system
+data:
+  config.yaml: |
+    shadow_mode: false
+    state_db_path: "/var/lib/mtawaf/state.sqlite"
+
+    internal_cidrs:
+      - "10.0.0.0/8"
+      - "172.16.0.0/12"
+      - "192.168.0.0/16"
+
+    policy:
+      enforce_tiers:
+        - "step_up"
+      block_score_threshold: 0.85
+      throttle_score_threshold: 0.68
+      step_up_score_threshold: 0.52
+      alert_score_threshold: 0.38
+
+    ext_proc:
+      grpc_host: "0.0.0.0"
+      grpc_port: 9090
+      max_workers: 16
+      metrics_host: "0.0.0.0"
+      metrics_port: 8085
+      max_body_bytes: 16384
+      trust_coraza_headers: true
+      strip_coraza_headers: true
+      inject_risk_headers: true
+      min_emit_tier: "alert"
+      output_format: "ocsf"
+      emit_stdout: true
+
+    ueba:
+      sensitive_route_patterns:
+        - "/export"
+        - "/dump"
+        - "/admin"
+        - "/api-keys"
+        - "/download"

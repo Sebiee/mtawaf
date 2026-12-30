@@ -1,0 +1,205 @@
+name: Publish GHCR Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag for mtawaf
+        required: false
+        default: "0.8.0"
+      build_coraza:
+        description: Force rebuild of coraza-proxy-wasm-mtawaf
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      coraza: ${{ steps.chk.outputs.coraza }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check if coraza-bridge changed
+        id: chk
+        run: |
+          if [ "${{ inputs.build_coraza }}" = "true" ]; then
+            echo "coraza=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PREV=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          if [ -z "$PREV" ] || [ -n "$(git diff --name-only "$PREV" HEAD -- coraza-bridge/)" ]; then
+            echo "coraza=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "coraza=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  mtawaf-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/v}"
+          else
+            TAG="0.8.0"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build mtawaf runtime and slim-rust images with baked payload_v13 + GeoIP
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          docker build \
+            --progress=plain \
+            --platform linux/amd64 \
+            -t "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}" \
+            -t ghcr.io/sebiee/mtawaf:latest \
+            --build-arg PAYLOAD_BUNDLE_URL=https://github.com/Sebiee/mtawaf/releases/download/payload-v13/mtawaf-payload-bundle.zip \
+            --build-arg PAYLOAD_BUNDLE_SHA256=5bc9a6ace06616e541ab650d172e5ec7a69754cca6bba261bd4d8273748658e4 \
+            --build-arg FETCH_GEOIP=1 \
+            .
+          docker build \
+            --progress=plain \
+            --platform linux/amd64 \
+            --target slim-rust \
+            -t "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}-slim" \
+            -t ghcr.io/sebiee/mtawaf:slim \
+            --build-arg PAYLOAD_BUNDLE_URL=https://github.com/Sebiee/mtawaf/releases/download/payload-v13/mtawaf-payload-bundle.zip \
+            --build-arg PAYLOAD_BUNDLE_SHA256=5bc9a6ace06616e541ab650d172e5ec7a69754cca6bba261bd4d8273748658e4 \
+            --build-arg FETCH_GEOIP=1 \
+            .
+
+      - name: Verify baked models and GeoIP inside images
+        run: |
+          docker run --rm --entrypoint mtawaf-rs "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}" bench --iters 2000 --payload-model /models/payload_v5
+          docker run --rm --entrypoint mtawaf-rs "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}-slim" bench --iters 2000 --payload-model /models/payload_v5
+          docker run --rm -i --entrypoint python3 "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}" - <<'PY'
+          import os
+          from mtawaf.engines.payload_ml import OnnxBytePayloadModel
+          from mtawaf.geo import MaxMindGeoResolver
+          from mtawaf.native_engine import NativeMtawafPipeline
+          for p in ('/models/payload_v5/manifest.json', '/models/payload_v5/payload_encoder.onnx', '/models/payload_v5/payload_verifier.onnx', '/models/payload_v13/manifest.json', '/geoip/city.mmdb', '/geoip/asn.mmdb'):
+              assert os.path.isfile(p), f'missing {p}'
+              print(p, os.path.getsize(p))
+          assert not os.path.exists('/usr/local/lib/libcoraza_crs.so'), 'libcoraza_crs.so should not be in Zero-Coraza image'
+          pm = OnnxBytePayloadModel('/models/payload_v5', verify_sha256=True)
+          assert pm.verifier_sess is not None, 'Stage 2 verifier failed to load'
+          assert abs(pm.alert_threshold - 0.94079) < 1e-4 and abs(pm.block_threshold - 0.98718) < 1e-4, (pm.alert_threshold, pm.block_threshold)
+          print('payload_ml v13 thresholds:', pm.alert_threshold, pm.block_threshold)
+          res = MaxMindGeoResolver('/geoip/city.mmdb', '/geoip/asn.mmdb')
+          assert res.is_loaded, 'MaxMindGeoResolver failed to load'
+          res.close()
+          cfg = {'state_db_path': ':memory:', 'embedded_coraza': {'enabled': True, 'max_paranoia': 2}, 'payload_ml': {'enabled': True, 'onnx_model_path': '/models/payload_v5'}, 'policy': {'preset': 'balanced'}}
+          r2s_body = '{"then":"$1:__proto__:then","status":"resolved_model","reason":-1,"value":"{\\"then\\":\\"$B0\\"}"}'
+          consent_cookie = 'consent_prefs={"categories":["necessary"],"revision":0,"rfc_cookie":false,"consent_date":"2026-01-15T12:00:00.000Z"}'
+          with NativeMtawafPipeline(cfg) as rs:
+              d_sqli = rs.evaluate_request({'ts': 1.0, 'client_ip': '198.51.100.1', 'method': 'GET', 'host': 'app.example', 'path': '/search', 'query': "q=1' UNION SELECT 1,2,3--", 'headers': {'host': 'app.example', 'user-agent': 'Mozilla/5.0'}})
+              assert d_sqli['tier'] == 'block', d_sqli
+              d_r2s = rs.evaluate_request({'ts': 2.0, 'client_ip': '198.51.100.2', 'method': 'POST', 'host': 'app.example', 'path': '/', 'headers': {'host': 'app.example', 'content-type': 'application/json', 'user-agent': 'Mozilla/5.0'}, 'body': r2s_body})
+              assert d_r2s['tier'] == 'block', d_r2s
+              d_env = rs.evaluate_request({'ts': 3.0, 'client_ip': '198.51.100.3', 'method': 'GET', 'host': 'app.example', 'path': '/.env', 'headers': {'host': 'app.example', 'user-agent': 'Mozilla/5.0'}})
+              assert d_env['tier'] == 'block', d_env
+              d_ok = rs.evaluate_request({'ts': 4.0, 'client_ip': '198.51.100.4', 'method': 'POST', 'host': 'app.example.org', 'path': '/form', 'headers': {'host': 'app.example.org', 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'Mozilla/5.0', 'cookie': consent_cookie}, 'body': 'javax.faces.ViewState=12345%3A67890'})
+              assert d_ok['tier'] == 'allow', d_ok
+          print('Zero-Coraza v0.8.0 + payload_v13 verified OK')
+          PY
+
+      - name: Push mtawaf images to GHCR
+        run: |
+          docker push "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}"
+          docker push ghcr.io/sebiee/mtawaf:latest
+          docker push "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}-slim"
+          docker push ghcr.io/sebiee/mtawaf:slim
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}")
+          SLIM_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}-slim")
+          echo "MTAWAF_DIGEST=$DIGEST"
+          echo "MTAWAF_SLIM_DIGEST=$SLIM_DIGEST"
+
+  coraza-bridge-image:
+    needs: changes
+    if: needs.changes.outputs.coraza == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Cache TinyGo & Go build caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/tinygo
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.cache/tinygo
+          key: coraza-tinygo-0.34.0-go1.23
+
+      - name: Install TinyGo 0.34.0
+        run: |
+          if [ ! -x "$HOME/tinygo/bin/tinygo" ]; then
+            gh release download v0.34.0 -p '*.linux-amd64.tar.gz' -D /tmp -R github.com/tinygo-org/tinygo
+            tar -xf /tmp/tinygo0.34.0.linux-amd64.tar.gz -C "$HOME"
+          fi
+          echo "$HOME/tinygo/bin" >> "$GITHUB_PATH"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clone & patch coraza-proxy-wasm 0.6.0
+        run: |
+          git clone --depth 1 --branch 0.6.0 https://github.com/corazawaf/coraza-proxy-wasm.git /tmp/coraza-proxy-wasm
+          python3 coraza-bridge/apply_patch.py /tmp/coraza-proxy-wasm
+
+      - name: Build & test patched WASM filter
+        working-directory: /tmp/coraza-proxy-wasm
+        env:
+          MULTIPHASE_EVAL: "true"
+        run: |
+          go test ./wasmplugin/...
+          go run mage.go build
+          ls -lh build/main.wasm
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push coraza-proxy-wasm-mtawaf OCI image to GHCR
+        id: push_wasm
+        uses: docker/build-push-action@v6
+        with:
+          context: /tmp/coraza-proxy-wasm
+          file: /tmp/coraza-proxy-wasm/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/sebiee/coraza-proxy-wasm-mtawaf:0.6.0
+            ghcr.io/sebiee/coraza-proxy-wasm-mtawaf:latest
+
+      - name: Print coraza-bridge digest
+        run: echo "CORAZA_DIGEST=${{ steps.push_wasm.outputs.digest }}"

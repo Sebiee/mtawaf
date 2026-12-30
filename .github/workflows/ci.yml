@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          uv venv --clear
+          uv pip install -e ".[runtime,dev]"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: native/libcoraza/go.sum
+      - name: Build native libcoraza_crs.so
+        run: |
+          cd native/libcoraza
+          CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o ../../src/mtawaf/engines/libcoraza_crs.so .
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/mtawaf-rs
+      - name: Install SQLite dev headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+      - name: Test & build native Rust hot path (mtawaf-rs)
+        run: |
+          cargo test --manifest-path native/mtawaf-rs/Cargo.toml --release
+          cargo build --manifest-path native/mtawaf-rs/Cargo.toml --release
+      - name: Run unit & integration tests
+        run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/pytest -v
+      - name: Run synthetic, multi-stack & BOLA benchmarks
+        run: |
+          .venv/bin/mtawaf bench-synthetic
+          .venv/bin/mtawaf bench-stacks
+          .venv/bin/mtawaf bench-bola
+          .venv/bin/mtawaf bench-cohort
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: docker build --progress=plain --platform linux/amd64 -t mtawaf:ci .
+      - name: Smoke-test container image
+        run: |
+          docker run --rm mtawaf:ci --help
+          docker run --rm mtawaf:ci bench-synthetic
+          docker run --rm --entrypoint mtawaf-rs mtawaf:ci bench --iters 5000
+          docker run --rm --entrypoint python3 mtawaf:ci -c "
+          from mtawaf.native_engine import NativeMtawafPipeline
+          from mtawaf.pipeline import MtawafPipeline
+          from mtawaf.policy import PolicyConfig
+          from mtawaf.schema import RequestEvent
+          cfg = {'state_db_path': ':memory:', 'embedded_coraza': {'enabled': True, 'max_paranoia': 2}, 'policy': {'preset': 'permissive'}}
+          py = MtawafPipeline(PolicyConfig.from_dict(cfg))
+          assert py.embedded_coraza is not None and not py.embedded_coraza.enabled
+          ev_env = RequestEvent(ts=1.0, client_ip='198.51.100.1', method='GET', host='app.example', path='/.env', user_agent='Mozilla/5.0', headers={'host': 'app.example', 'user-agent': 'Mozilla/5.0'})
+          ev_cc = RequestEvent(ts=2.0, client_ip='198.51.100.2', method='GET', host='app.example', path='/form', user_agent='Mozilla/5.0', headers={'host': 'app.example', 'user-agent': 'Mozilla/5.0', 'cookie': 'consent_prefs={\"categories\":[],\"revision\":0,\"rfc_cookie\":false,\"consent_date\":\"2026-01-15T12:00:00.000Z\"}'})
+          assert py.process_event(ev_env).tier.value == 'block'
+          assert py.process_event(ev_cc).tier.value == 'allow'
+          with NativeMtawafPipeline(cfg) as rs:
+              assert rs.process_event(ev_env)['tier'] == 'block'
+              assert rs.process_event(ev_cc)['tier'] == 'allow'
+          print('Zero-Coraza v0.8.0 container smoke test OK')
+          "

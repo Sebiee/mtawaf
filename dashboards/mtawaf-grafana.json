@@ -1,0 +1,545 @@
+{
+  "uid": "mtawaf",
+  "title": "mtawaf",
+  "description": "mtawaf Envoy ext_proc + Coraza inline bridge: latency, decisions by tier, reason codes, errors, top offending IPs/routes, and live OCSF findings.",
+  "tags": ["waf", "mtawaf", "security"],
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 41,
+  "time": { "from": "now-6h", "to": "now" },
+  "refresh": "30s",
+  "timezone": "browser",
+  "templating": {
+    "list": [
+      {
+        "name": "prom",
+        "label": "Metrics",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Cluster metrics", "value": "cluster-prometheus" }
+      },
+      {
+        "name": "vlogs",
+        "label": "Logs",
+        "type": "datasource",
+        "query": "victoriametrics-logs-datasource",
+        "current": { "text": "Platform logs", "value": "platform-logs" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Overview",
+      "collapsed": false,
+      "gridPos": { "x": 0, "y": 0, "w": 24, "h": 1 }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Service Up",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 0, "y": 1, "w": 4, "h": 4 },
+      "targets": [
+        { "expr": "min(up{job=\"mtawaf\"})", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Requests / s",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 4, "y": 1, "w": 4, "h": 4 },
+      "targets": [
+        { "expr": "sum(rate(mtawaf_ext_proc_requests_total[5m]))", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 2 } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Latency p50",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 8, "y": 1, "w": 4, "h": 4 },
+      "targets": [
+        { "expr": "max(mtawaf_latency_p50_ms)", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 5 }, { "color": "red", "value": 20 }] }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Latency p99",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 12, "y": 1, "w": 4, "h": 4 },
+      "targets": [
+        { "expr": "max(mtawaf_latency_p99_ms)", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 20 }, { "color": "red", "value": 50 }] }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "ext_proc Errors (1h)",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 16, "y": 1, "w": 4, "h": 4 },
+      "targets": [
+        { "expr": "sum(increase(mtawaf_ext_proc_errors_total[1h]))", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Coraza Inline (1h)",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 20, "y": 1, "w": 4, "h": 4 },
+      "targets": [
+        { "expr": "sum(increase(mtawaf_ext_proc_coraza_inline_total[1h]))", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "decimals": 0 } }
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "Latency, Decisions & Reason Codes",
+      "collapsed": false,
+      "gridPos": { "x": 0, "y": 5, "w": 24, "h": 1 }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Scoring Latency (p50 / p99)",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 0, "y": 6, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "max(mtawaf_latency_p50_ms)", "legendFormat": "p50", "refId": "A" },
+        { "expr": "max(mtawaf_latency_p99_ms)", "legendFormat": "p99", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Intended Decisions by Tier",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 12, "y": 6, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum by (tier) (rate(mtawaf_intended_decisions_total[5m]))", "legendFormat": "{{tier}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Reason Codes (Non-Allow Detections)",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 0, "y": 13, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum by (code) (rate(mtawaf_reason_code_total[5m])) > 0", "legendFormat": "{{code}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "ext_proc Throughput & Errors",
+      "datasource": { "type": "prometheus", "uid": "${prom}" },
+      "gridPos": { "x": 12, "y": 13, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum(rate(mtawaf_ext_proc_requests_total[5m]))", "legendFormat": "requests/s", "refId": "A" },
+        { "expr": "sum(rate(mtawaf_ext_proc_responses_total[5m]))", "legendFormat": "responses/s", "refId": "B" },
+        { "expr": "sum(rate(mtawaf_ext_proc_errors_total[5m]))", "legendFormat": "errors/s", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 13,
+      "type": "row",
+      "title": "OCSF Findings (VictoriaLogs)",
+      "collapsed": false,
+      "gridPos": { "x": 0, "y": 20, "w": 24, "h": 1 }
+    },
+    {
+      "id": 14,
+      "type": "table",
+      "title": "Top Offending Client IPs",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${vlogs}" },
+      "gridPos": { "x": 0, "y": 21, "w": 24, "h": 9 },
+      "options": { "showHeader": true, "cellHeight": "sm" },
+      "transformations": [
+        { "id": "extractFields", "options": { "source": "labels", "format": "auto", "replace": true, "keepTime": false } },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "conversions": [
+              { "targetField": "hits", "destinationType": "number" },
+              { "targetField": "max_risk", "destinationType": "number" }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "hits": 0,
+              "src_endpoint.ip": 1,
+              "country": 2,
+              "city": 3,
+              "asn": 4,
+              "org": 5,
+              "dc": 6,
+              "max_risk": 7,
+              "severities": 8,
+              "reasons": 9
+            },
+            "renameByName": {
+              "hits": "Hits",
+              "src_endpoint.ip": "Client IP",
+              "country": "Country",
+              "city": "City",
+              "asn": "ASN",
+              "org": "Network / Org",
+              "dc": "DC/VPN",
+              "max_risk": "Max Risk",
+              "severities": "Severity",
+              "reasons": "Reasons"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "cellOptions": { "type": "auto" }, "inspect": true } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Client IP" },
+            "properties": [
+              { "id": "custom.width", "value": 140 },
+              {
+                "id": "links",
+                "value": [
+                  { "title": "WHOIS / RDAP (ipinfo.io)", "url": "https://ipinfo.io/${__value.raw}", "targetBlank": true },
+                  { "title": "AbuseIPDB", "url": "https://www.abuseipdb.com/check/${__value.raw}", "targetBlank": true },
+                  { "title": "Filter logs in Grafana", "url": "/d/logs/logs?${__url_time_range}&var-ds=platform-logs&var-search=${__value.raw}" }
+                ]
+              }
+            ]
+          },
+          { "matcher": { "id": "byName", "options": "Hits" }, "properties": [{ "id": "custom.width", "value": 75 }] },
+          { "matcher": { "id": "byName", "options": "Country" }, "properties": [{ "id": "custom.width", "value": 80 }] },
+          { "matcher": { "id": "byName", "options": "City" }, "properties": [{ "id": "custom.width", "value": 120 }] },
+          { "matcher": { "id": "byName", "options": "ASN" }, "properties": [{ "id": "custom.width", "value": 85 }] },
+          { "matcher": { "id": "byName", "options": "DC/VPN" }, "properties": [{ "id": "custom.width", "value": 80 }] },
+          {
+            "matcher": { "id": "byName", "options": "Max Risk" },
+            "properties": [
+              { "id": "custom.width", "value": 90 },
+              { "id": "decimals", "value": 2 },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    { "color": "green", "value": null },
+                    { "color": "yellow", "value": 0.52 },
+                    { "color": "orange", "value": 0.68 },
+                    { "color": "red", "value": 0.85 }
+                  ]
+                }
+              }
+            ]
+          },
+          { "matcher": { "id": "byName", "options": "Severity" }, "properties": [{ "id": "custom.width", "value": 110 }] }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${vlogs}" },
+          "editorMode": "code",
+          "expr": "k8s.namespace.name:=gateway k8s.container.name:=mtawaf \"Detection Finding\" | unpack_json | stats by (src_endpoint.ip) count() as hits, max(unmapped.risk_score) as max_risk, any(src_endpoint.location.country) as country, any(src_endpoint.location.city) as city, any(src_endpoint.autonomous_system.number) as asn, any(src_endpoint.autonomous_system.name) as org, any(unmapped.is_vpn_or_dc) as dc, uniq_values(severity) as severities, any(unmapped.reason_codes) as reasons | sort by (hits desc) | limit 25",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "table",
+      "title": "Top Targeted Routes & Findings",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${vlogs}" },
+      "gridPos": { "x": 0, "y": 30, "w": 24, "h": 9 },
+      "options": { "showHeader": true, "cellHeight": "sm" },
+      "transformations": [
+        { "id": "extractFields", "options": { "source": "labels", "format": "auto", "replace": true, "keepTime": false } },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "conversions": [
+              { "targetField": "hits", "destinationType": "number" },
+              { "targetField": "ips", "destinationType": "number" },
+              { "targetField": "max_risk", "destinationType": "number" }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "hits": 0,
+              "severity": 1,
+              "ips": 2,
+              "max_risk": 3,
+              "finding_info.title": 4,
+              "url": 5,
+              "reasons": 6,
+              "sample": 7,
+              "detail": 8
+            },
+            "renameByName": {
+              "hits": "Hits",
+              "severity": "Severity",
+              "ips": "IPs",
+              "max_risk": "Max Risk",
+              "finding_info.title": "Finding",
+              "url": "URL",
+              "reasons": "Reasons",
+              "sample": "Sample",
+              "detail": "Detail"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "cellOptions": { "type": "auto" }, "inspect": true } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "Hits" }, "properties": [{ "id": "custom.width", "value": 75 }] },
+          {
+            "matcher": { "id": "byName", "options": "Severity" },
+            "properties": [
+              { "id": "custom.width", "value": 100 },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "Critical": { "color": "red" },
+                      "High": { "color": "orange" },
+                      "Medium": { "color": "yellow" },
+                      "Low": { "color": "blue" },
+                      "Informational": { "color": "green" }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          { "matcher": { "id": "byName", "options": "IPs" }, "properties": [{ "id": "custom.width", "value": 65 }] },
+          {
+            "matcher": { "id": "byName", "options": "Max Risk" },
+            "properties": [
+              { "id": "custom.width", "value": 90 },
+              { "id": "decimals", "value": 2 },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    { "color": "green", "value": null },
+                    { "color": "yellow", "value": 0.52 },
+                    { "color": "orange", "value": 0.68 },
+                    { "color": "red", "value": 0.85 }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Finding" },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  { "title": "Filter in Logs", "url": "/d/logs/logs?${__url_time_range}&var-ds=platform-logs&var-search=\"${__value.raw}\"" }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${vlogs}" },
+          "editorMode": "code",
+          "expr": "k8s.namespace.name:=gateway k8s.container.name:=mtawaf \"Detection Finding\" | unpack_json | stats by (finding_info.title, severity) count() as hits, count_uniq(src_endpoint.ip) as ips, max(unmapped.risk_score) as max_risk, any(unmapped.url) as url, any(unmapped.reason_codes) as reasons, any(unmapped.matched_sample) as sample, any(unmapped.top_detail) as detail | sort by (hits desc) | limit 25",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "table",
+      "title": "Recent Findings — FP Triage",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${vlogs}" },
+      "gridPos": { "x": 0, "y": 39, "w": 24, "h": 10 },
+      "options": { "showHeader": true, "cellHeight": "sm" },
+      "transformations": [
+        { "id": "extractFields", "options": { "source": "labels", "format": "auto", "replace": false, "keepTime": true } },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Line": true, "labels": true },
+            "indexByName": {
+              "Time": 0,
+              "severity": 1,
+              "unmapped.intended_tier": 2,
+              "src_endpoint.ip": 3,
+              "src_endpoint.location.country": 4,
+              "src_endpoint.autonomous_system.name": 5,
+              "unmapped.method": 6,
+              "unmapped.host": 7,
+              "unmapped.url": 8,
+              "unmapped.reason_codes": 9,
+              "unmapped.matched_sample": 10,
+              "unmapped.top_detail": 11,
+              "trace_id": 12
+            },
+            "renameByName": {
+              "severity": "Severity",
+              "unmapped.intended_tier": "Tier",
+              "src_endpoint.ip": "Client IP",
+              "src_endpoint.location.country": "Country",
+              "src_endpoint.autonomous_system.name": "Org",
+              "unmapped.method": "Method",
+              "unmapped.host": "Host",
+              "unmapped.url": "URL",
+              "unmapped.reason_codes": "Reasons",
+              "unmapped.matched_sample": "Matched Sample",
+              "unmapped.top_detail": "Detail",
+              "trace_id": "Trace ID"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "cellOptions": { "type": "auto" }, "inspect": true } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "Time" }, "properties": [{ "id": "custom.width", "value": 155 }] },
+          {
+            "matcher": { "id": "byName", "options": "Severity" },
+            "properties": [
+              { "id": "custom.width", "value": 95 },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "Critical": { "color": "red" },
+                      "High": { "color": "orange" },
+                      "Medium": { "color": "yellow" },
+                      "Low": { "color": "blue" },
+                      "Informational": { "color": "green" }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          { "matcher": { "id": "byName", "options": "Tier" }, "properties": [{ "id": "custom.width", "value": 85 }] },
+          {
+            "matcher": { "id": "byName", "options": "Client IP" },
+            "properties": [
+              { "id": "custom.width", "value": 135 },
+              {
+                "id": "links",
+                "value": [
+                  { "title": "WHOIS / RDAP (ipinfo.io)", "url": "https://ipinfo.io/${__value.raw}", "targetBlank": true },
+                  { "title": "AbuseIPDB", "url": "https://www.abuseipdb.com/check/${__value.raw}", "targetBlank": true },
+                  { "title": "Filter logs in Grafana", "url": "/d/logs/logs?${__url_time_range}&var-ds=platform-logs&var-search=${__value.raw}" }
+                ]
+              }
+            ]
+          },
+          { "matcher": { "id": "byName", "options": "Country" }, "properties": [{ "id": "custom.width", "value": 75 }] },
+          { "matcher": { "id": "byName", "options": "Method" }, "properties": [{ "id": "custom.width", "value": 75 }] },
+          {
+            "matcher": { "id": "byName", "options": "Trace ID" },
+            "properties": [
+              { "id": "custom.width", "value": 135 },
+              {
+                "id": "links",
+                "value": [
+                  { "title": "Find trace in Logs", "url": "/d/logs/logs?${__url_time_range}&var-ds=platform-logs&var-search=${__value.raw}" }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${vlogs}" },
+          "editorMode": "code",
+          "expr": "k8s.namespace.name:=gateway k8s.container.name:=mtawaf \"Detection Finding\" | unpack_json | fields _time, severity, unmapped.intended_tier, src_endpoint.ip, src_endpoint.location.country, src_endpoint.autonomous_system.name, unmapped.method, unmapped.host, unmapped.url, unmapped.reason_codes, unmapped.matched_sample, unmapped.top_detail, trace_id | limit 50",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "logs",
+      "title": "Live OCSF Detection Findings",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${vlogs}" },
+      "gridPos": { "x": 0, "y": 49, "w": 24, "h": 10 },
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${vlogs}" },
+          "editorMode": "code",
+          "expr": "k8s.namespace.name:=gateway k8s.container.name:=mtawaf \"Detection Finding\"",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

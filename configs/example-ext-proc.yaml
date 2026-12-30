@@ -1,0 +1,138 @@
+# Standalone Envoy External Processor (ext_proc v3) configuration for mtawaf
+# Zero VictoriaLogs dependency: receives headers, POST bodies, response status & bytes_sent directly from Envoy.
+
+shadow_mode: false
+state_db_path: "data/mtawaf_state.sqlite"
+# Optional modular drop-in directory (defaults to sibling overrides.d/ if present):
+# overrides_dir: "overrides.d"
+
+internal_cidrs:
+  - "10.0.0.0/8"
+  - "172.16.0.0/12"
+  - "192.168.0.0/16"
+
+policy:
+  # Optional built-in preset: permissive | balanced | strict.
+  # Any explicit threshold, capability, or embedded_coraza field overrides the preset.
+  # preset: "balanced"
+  # Optional per-host / per-route / per-method profiles (most specific match wins):
+  # profiles:
+  #   - name: "api-enforce"
+  #     hosts: ["api.example.org"]
+  #     routes: ["/api/*"]
+  #     mode: "enforce"          # shadow | step_up | enforce
+  #     block_score_threshold: 0.80
+  #   - name: "legacy-shadow"
+  #     hosts: ["legacy.example.org"]
+  #     mode: "shadow"
+  # Optional per-capability enforcement mode (off | shadow | step_up | enforce):
+  # capabilities:
+  #   static_rules: "enforce"
+  #   crs: "enforce"
+  #   crs_disambiguator: "shadow"
+  #   burst_abuse: "shadow"
+  #   protocol: "shadow"
+  #   payload_ml: "shadow"
+  #   capability_bola: "shadow"
+  #   cohort: "shadow"
+  #   active_defense: "shadow"
+  #   ueba: "shadow"
+  # Granular enforcement: inject X-Risk-Action: step_up_mfa actively on STEP_UP
+  # while keeping BLOCK and THROTTLE in shadow/alert mode until ready.
+  # Add "throttle" and "block" when moving to full active enforcement.
+  enforce_tiers:
+    - "step_up"
+  block_score_threshold: 0.85
+  throttle_score_threshold: 0.68
+  step_up_score_threshold: 0.52
+  alert_score_threshold: 0.38
+
+# Optional in-process native Coraza v3 + CRS v4 sensor (libcoraza_crs.so):
+# embedded_coraza:
+#   enabled: true
+#   max_paranoia: 2
+#   waf_bodies: "log"           # off | log | reject
+#   crs_block_threshold: 15     # default PL1 anomaly score threshold (0 disables CRS PL1 block)
+#   crs_host_thresholds:        # optional per-host overrides
+#     api.example.org: 10
+
+ext_proc:
+  grpc_host: "0.0.0.0"
+  grpc_port: 9090
+  max_workers: 16
+  metrics_host: "127.0.0.1"
+  metrics_port: 8085
+  max_body_bytes: 16384
+  trust_coraza_headers: true
+  strip_coraza_headers: true
+  inject_risk_headers: true
+  min_emit_tier: "alert"       # allow | watch | alert | step_up | throttle | block
+  output_format: "ocsf"        # ocsf | json
+  emit_stdout: true
+  # findings_file: "ext_proc_findings.jsonl"
+  # Value-flow capability tracking reads response bodies: set the gateway's response
+  # body mode to Streamed too. Every ExtProcConfig field can be set here; an unknown
+  # key is reported at start.
+  inspect_response_body: false
+  max_response_body_bytes: 16384
+  # Statuses of a stream answered before ext_proc (Coraza's deny statuses): such a
+  # request is recorded against its client. Needs request.* response attributes
+  # (docs/envoy-gateway-ext-proc.yaml).
+  upstream_block_statuses: [400, 403, 406, 413]
+  # Hot-reload ConfigMap ..data watcher / poll interval & pre-apply backtest dry-run gate:
+  config_reload_interval_sec: 5.0
+  reload_dry_run_mode: "log"        # off | log | enforce
+  reload_max_benign_escalations: 0
+
+# Optional narrow, auditable exceptions (prefer managing via `mtawaf tune add-exception` in overrides.d/):
+# exceptions:
+#   - name: "ci-healthcheck"
+#     hosts: ["api.example.org"]
+#     routes: ["/healthz"]
+#     reason_codes: ["WORKFLOW_SENSITIVE_JUMP"]
+#     action: "suppress_reasons"
+#     expires: "2027-06-30"
+#     rationale: "Monitoring probe skips workflow preamble"
+
+active_defense:
+  # HMAC key for canary tokens, PoW challenges and clearance cookies. Without one of
+  # secret_key, secret_key_file or MTAWAF_ACTIVE_DEFENSE_SECRET, a key is generated once
+  # and kept in state_db_path; replicas that must accept each other's tokens share one.
+  # secret_key_file: "/var/run/secrets/mtawaf/active-defense"
+  # entity: quarantine the actor/session/IP+JA4 that tripped a trap (default);
+  # entity_and_ip: also everyone behind its IP (a shared NAT included).
+  quarantine_scope: "entity"
+
+ueba:
+  sensitive_route_patterns:
+    - "/export"
+    - "/dump"
+    - "/admin"
+    - "/api-keys"
+    - "/download"
+
+# Milestone 4: Cross-IP cohort campaign detection, backtest gate, and safe async summarizer
+# cohort:
+#   enabled: true
+#   window_sec: 300.0
+#   min_distinct_ips: 5
+# backtest:
+#   enabled: true
+#   min_history_for_block: 30
+#   max_step_up_fpr: 0.005
+# summarizer:
+#   enabled: true
+#   webhook_url: ""  # Optional Slack/Grafana/webhook receiving structural counts ONLY (no raw payloads)
+
+# Optional Engine 3 ONNX payload model:
+# payload_ml:
+#   onnx_model_path: "models/payload_v3"
+
+# Optional Engine 1 local GBDT + route baseline bundle:
+# crs_abuse:
+#   model_dir: "models/crs_gbdt_v1"
+
+# Optional GeoIP MMDBs (`mtawaf fetch-geoip`):
+# geo:
+#   city_mmdb: "data/geoip/city.mmdb"
+#   asn_mmdb: "data/geoip/asn.mmdb"

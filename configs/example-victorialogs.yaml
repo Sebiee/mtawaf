@@ -1,0 +1,72 @@
+# Example configuration for read-only replay against VictoriaLogs
+# (Envoy Gateway JSON access logs + Coraza WASM logs)
+
+shadow_mode: true
+state_db_path: ":memory:"
+
+internal_cidrs:
+  - "10.0.0.0/8"
+  - "192.168.0.0/16"
+
+victorialogs:
+  # Leave url null when passing --kubeconfig on the CLI (so kubectl port-forward is used).
+  # Or set e.g. url: "http://127.0.0.1:9428" if you already have a local port-forward running.
+  url: null
+  coraza_tenant: 0
+  access_tenants:
+    - 0
+    - 1
+  hours: 2
+  limit: 50000
+  public_only: true
+  warmup_frac: 0.25
+  regular_min_ok: 5
+  # Optional Kubernetes port-forward & LogsQL filter overrides for other clusters:
+  # namespace: "cluster-monitoring"
+  # service: "svc/victorialogs"
+  # port: 9428
+  # ingress_query: "gateway.ingress:=true"
+  # public_pod_filter: "gateway.pod:public*"
+  # coraza_query: 'k8s.namespace.name:=gateway k8s.container.name:=envoy "Coraza:"'
+  # coraza_public_pod_filter: "k8s.pod.name:public*"
+
+ueba:
+  sensitive_route_patterns:
+    - "/export"
+    - "/dump"
+    - "/admin"
+    - "/api-keys"
+    - "/download"
+
+# Optional offline GeoIP MMDBs (MaxMind GeoLite2 or DB-IP Lite via `mtawaf fetch-geoip`)
+# geo:
+#   city_mmdb: "data/geoip/city.mmdb"
+#   asn_mmdb: "data/geoip/asn.mmdb"
+
+# Optional locally-trained Engine 1 GBDT + route baseline bundle (`mtawaf train-crs-local`)
+# crs_abuse:
+#   model_dir: "models/crs_gbdt_v1"
+
+# Optional continuous live shadow poller settings (`mtawaf shadow`):
+# shadow:
+#   poll_interval_sec: 10.0
+#   lag_sec: 5.0
+#   overlap_sec: 5.0
+#   warmup_minutes: 30
+#   min_emit_tier: "alert"       # allow | watch | alert | step_up | throttle | block
+#   output_format: "ocsf"        # ocsf | json
+#   metrics_host: "127.0.0.1"
+#   metrics_port: 8085
+#   checkpoint_file: "data/shadow_checkpoint.json"
+#   findings_file: "shadow_findings.jsonl"
+
+# Optional narrow, auditable exceptions (only suppresses named reason codes, never unrelated attacks):
+# exceptions:
+#   - name: "job-listener-workflow"
+#     hosts: ["docs.example.org"]
+#     prev_routes: ["/api/v1/jobs"]
+#     routes: ["/api/v1/export-bundle"]
+#     cidrs: ["198.51.100.14/32"]
+#     reason_codes: ["WORKFLOW_SENSITIVE_JUMP"]
+#     action: "suppress_reasons"   # or "downgrade_to_watch" / "allow"
+#     # expires: "2027-06-30"
