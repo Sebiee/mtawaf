@@ -36,8 +36,6 @@ enum Commands {
         #[arg(long)]
         payload_model: Option<String>,
         #[arg(long)]
-        crs_model: Option<String>,
-        #[arg(long)]
         geo_city: Option<String>,
         #[arg(long)]
         geo_asn: Option<String>,
@@ -83,8 +81,6 @@ enum Commands {
         #[arg(long)]
         access_log: PathBuf,
         #[arg(long)]
-        coraza_log: Option<PathBuf>,
-        #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long, default_value_t = 0.25)]
         warmup_frac: f64,
@@ -92,8 +88,6 @@ enum Commands {
         internal_cidrs: Vec<String>,
         #[arg(long)]
         payload_model: Option<String>,
-        #[arg(long)]
-        crs_model: Option<String>,
         #[arg(long)]
         geo_city: Option<String>,
         #[arg(long)]
@@ -119,8 +113,6 @@ enum Commands {
         internal_cidrs: Vec<String>,
         #[arg(long)]
         payload_model: Option<String>,
-        #[arg(long)]
-        crs_model: Option<String>,
         #[arg(long)]
         geo_city: Option<String>,
         #[arg(long)]
@@ -183,7 +175,6 @@ fn main() -> Result<(), String> {
             metrics_host,
             metrics_port,
             payload_model,
-            crs_model,
             geo_city,
             geo_asn,
             state_db,
@@ -199,9 +190,6 @@ fn main() -> Result<(), String> {
             let mut pcfg = load_cfg(config.as_ref(), overrides_dir.as_ref())?;
             if let Some(m) = payload_model {
                 set_yaml_str(&mut pcfg.payload_ml, "onnx_model_path", &m);
-            }
-            if let Some(m) = crs_model {
-                set_yaml_str(&mut pcfg.crs_abuse, "model_dir", &m);
             }
             if let Some(g) = geo_city {
                 set_yaml_str(&mut pcfg.geo, "city_mmdb", &g);
@@ -371,12 +359,10 @@ fn main() -> Result<(), String> {
         }
         Commands::ReplayJsonl {
             access_log,
-            coraza_log,
             config,
             warmup_frac,
             internal_cidrs,
             payload_model,
-            crs_model,
             geo_city,
             geo_asn,
             dump_findings,
@@ -396,16 +382,13 @@ fn main() -> Result<(), String> {
             if let Some(m) = payload_model {
                 set_yaml_str(&mut pcfg.payload_ml, "onnx_model_path", &m);
             }
-            if let Some(m) = crs_model {
-                set_yaml_str(&mut pcfg.crs_abuse, "model_dir", &m);
-            }
             if let Some(g) = geo_city {
                 set_yaml_str(&mut pcfg.geo, "city_mmdb", &g);
             }
             if let Some(g) = geo_asn {
                 set_yaml_str(&mut pcfg.geo, "asn_mmdb", &g);
             }
-            let events = load_jsonl_events(&access_log, coraza_log.as_deref())?;
+            let events = load_jsonl_events(&access_log)?;
             let summary = evaluate_replay(
                 events,
                 pcfg,
@@ -424,7 +407,6 @@ fn main() -> Result<(), String> {
             limit,
             internal_cidrs,
             payload_model,
-            crs_model,
             geo_city,
             geo_asn,
             dump_findings,
@@ -443,9 +425,6 @@ fn main() -> Result<(), String> {
             }
             if let Some(m) = payload_model {
                 set_yaml_str(&mut pcfg.payload_ml, "onnx_model_path", &m);
-            }
-            if let Some(m) = crs_model {
-                set_yaml_str(&mut pcfg.crs_abuse, "model_dir", &m);
             }
             if let Some(g) = geo_city {
                 set_yaml_str(&mut pcfg.geo, "city_mmdb", &g);

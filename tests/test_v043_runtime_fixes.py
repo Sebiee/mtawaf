@@ -6,7 +6,6 @@ import io
 import time
 from typing import Any
 
-from mtawaf.engines.crs_abuse import CrsDisambiguator, RouteBaselineStore
 from mtawaf.engines.payload_ml import OnnxBytePayloadModel, PayloadMlEngine, should_inspect_leaf
 from mtawaf.engines.protocol import ProtocolEnvelopeEngine
 from mtawaf.engines.ueba import HostModel
@@ -15,7 +14,7 @@ from mtawaf.ext_proc_proto import get_ext_proc_types
 from mtawaf.normalizer import extract_payload_leaves
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, RequestEvent
+from mtawaf.schema import RequestEvent
 
 
 class _Ctx:
@@ -138,13 +137,13 @@ def test_protocol_engine_detects_smuggling_and_high_bit_bypass():
     assert h == 0.0 and s == 0.0 and rs == []
 
 
-def test_ext_proc_counts_body_phase_coraza_blocks_without_app_403_noise():
+def test_ext_proc_counts_body_phase_upstream_blocks_without_app_403_noise():
     t = get_ext_proc_types()
     out = io.StringIO()
     pipe = MtawafPipeline(PolicyConfig(shadow_mode=True))
     svc = MtawafExtProcService(pipe, ExtProcConfig(), out_stream=out)
 
-    # Simulate 5 body-phase Coraza denials (request_headers seen, NOT evaluated yet -> response 406/413)
+    # Simulate 5 body-phase denials by a filter before ext_proc (request_headers seen, NOT evaluated yet -> response 406/413)
     for i, st_code in enumerate(("406", "406", "413", "406", "406")):
         list(svc.Process(iter([
             _req_headers(t, {":method": "POST", ":authority": "api.example", ":path": f"/upload/{i}"}, "203.0.113.40", eos=False),
@@ -161,7 +160,7 @@ def test_ext_proc_counts_body_phase_coraza_blocks_without_app_403_noise():
         ]), _Ctx()))
     assert pipe.upstream_blocked_total == 5
 
-    # Next allowed request from 203.0.113.40 carries REPEATED_CRS_PROBING history.
+    # Next allowed request from 203.0.113.40 carries REPEATED_PROBING history.
     dec = pipe.evaluate_request(RequestEvent(
         ts=time.time(),
         client_ip="203.0.113.40",
@@ -170,7 +169,7 @@ def test_ext_proc_counts_body_phase_coraza_blocks_without_app_403_noise():
         path="/api/items",
         query="id=1",
     ))
-    assert "REPEATED_CRS_PROBING" in {r.code for r in dec.reasons}
+    assert "REPEATED_PROBING" in {r.code for r in dec.reasons}
 
 
 def test_unencoded_path_metachars_are_inspected_by_engine3():
@@ -197,7 +196,7 @@ def test_unencoded_path_metachars_are_inspected_by_engine3():
     assert inspected is True and sc == 0.0 and rs == [] and spy.seen == [] and eng.events_inspected == 2
 
 
-def test_binary_content_type_skips_body_leaves_unless_crs_flagged():
+def test_binary_content_type_skips_body_leaves():
     for ct in ("image/png", "application/pdf", "application/octet-stream"):
         ev = RequestEvent(
             ts=1.0,
@@ -213,19 +212,6 @@ def test_binary_content_type_skips_body_leaves_unless_crs_flagged():
         assert "ARGS_GET:name" in zones
         assert "REQUEST_HEADERS:X-Custom" in zones
         assert not any(z.startswith(("body:", "REQUEST_BODY", "ARGS_POST:", "MULTIPART:")) for z in zones)
-
-        ev_crs = RequestEvent(
-            ts=2.0,
-            client_ip="198.51.100.1",
-            method="POST",
-            host="files.example",
-            path="/upload",
-            headers={"Content-Type": ct},
-            body='{"payload":"1\' UNION SELECT * FROM users--"}',
-            coraza=CorazaSignal(total_score=5, matched_rules=[(942100, "SQLi")], paranoia_levels=[1]),
-        )
-        zones_crs = {z for z, _ in extract_payload_leaves(ev_crs)}
-        assert any(z.startswith("body:") for z in zones_crs)
 
 
 def test_onnx_budget_priority_sort_and_early_exit():
@@ -328,83 +314,3 @@ def test_precompute_request_payload_matches_direct_evaluate_request():
     assert d1.intended_tier == d2.intended_tier
     assert d1.risk_score == d2.risk_score
     assert [r.code for r in d1.reasons] == [r.code for r in d2.reasons]
-
-
-def test_crs_safe_payload_ml_fp_veto():
-    import numpy as np
-
-    class _HighProbBooster:
-        def predict_proba(self, _feats: Any) -> np.ndarray:
-            return np.array([0.85], dtype=np.float32)
-
-    rb = RouteBaselineStore()
-    for i in range(5):
-        rb.observe_benign(
-            RequestEvent(
-                ts=100.0 + i,
-                client_ip="198.51.100.1",
-                method="GET",
-                host="cms.example",
-                path="/data:image/png;base64,iVBORw0KGgo=",
-                coraza=CorazaSignal(total_score=10, matched_rules=[(941130, "XSS"), (941170, "XSS")], paranoia_levels=[1]),
-                client_kind="internal",
-            )
-        )
-    dis = CrsDisambiguator(route_baselines=rb)
-    dis.booster = _HighProbBooster()
-
-    # (a) Multi-rule syntax FP (score=10) on known baseline route suppressed when Engine 3 inspected & cleared it
-    ev_multi_fp = RequestEvent(
-        ts=200.0,
-        client_ip="198.51.100.1",
-        method="GET",
-        host="cms.example",
-        path="/data:image/png;base64,iVBORw0KGgo=",
-        coraza=CorazaSignal(total_score=10, matched_rules=[(941130, "XSS"), (941170, "XSS")], paranoia_levels=[1]),
-        client_kind="internal",
-    )
-    sc_sup, _ = dis.score(ev_multi_fp, payload_ml_score=0.09, payload_ml_inspected=True)
-    assert sc_sup <= 0.20
-
-    # (d) Without payload_ml_inspected=True, score=10 multi-rule hit is NOT vetoed by the new branch
-    sc_no_insp, _ = dis.score(ev_multi_fp, payload_ml_score=0.09, payload_ml_inspected=False)
-    assert sc_no_insp >= 0.84
-
-    # (b) Unseen PL2 syntax-only FP from proven regular/internal client suppressed when Engine 3 strongly cleared payload
-    ev_pl2_fp = RequestEvent(
-        ts=201.0,
-        client_ip="198.51.100.9",
-        method="POST",
-        host="app.example",
-        path="/api/save",
-        coraza=CorazaSignal(total_score=8, matched_rules=[(941100, "XSS"), (942200, "SQLi")], paranoia_levels=[2]),
-        client_kind="regular",
-    )
-    sc_pl2_sup, _ = dis.score(ev_pl2_fp, recent_4xx_rate=0.0, recent_crs_hits=0, payload_ml_score=0.05, payload_ml_inspected=True)
-    assert sc_pl2_sup <= 0.25
-
-    # (e) Same unseen PL2 hit from unknown "other" client (no route baseline) is NOT vetoed
-    ev_pl2_other = RequestEvent(
-        ts=201.5,
-        client_ip="203.0.113.77",
-        method="POST",
-        host="app.example",
-        path="/api/save",
-        coraza=CorazaSignal(total_score=8, matched_rules=[(941100, "XSS"), (942200, "SQLi")], paranoia_levels=[2]),
-        client_kind="other",
-    )
-    sc_pl2_other, _ = dis.score(ev_pl2_other, recent_4xx_rate=0.0, recent_crs_hits=0, payload_ml_score=0.05, payload_ml_inspected=True)
-    assert sc_pl2_other >= 0.84
-
-    # (c) File-access/LFI rule 930130 (/.env) is NEVER vetoed even if Engine 3 cleared it
-    ev_env = RequestEvent(
-        ts=202.0,
-        client_ip="203.0.113.99",
-        method="GET",
-        host="app.example",
-        path="/.env",
-        coraza=CorazaSignal(total_score=5, matched_rules=[(930130, "Restricted File")], paranoia_levels=[2]),
-        client_kind="other",
-    )
-    sc_env, _ = dis.score(ev_env, payload_ml_score=0.05, payload_ml_inspected=True)
-    assert sc_env >= 0.84

@@ -76,4 +76,4 @@ def test_load_nginx_gz_host_filter_and_replay(tmp_path):
     assert evs[-1].client_kind == "other"
 
     rep = run_nginx_replay([str(tmp_path / "access.log*")], host="tickets.example.org", warmup_frac=0.25, verbose=False)
-    assert rep["new_detections_beyond_coraza_pl1"] > 0
+    assert rep["new_detections_other_clients"] > 0

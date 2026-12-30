@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Multi-stage hardened Zero-Coraza runtime image for mtawaf (slim, zero Go, zero torch)
+# Multi-stage hardened runtime image for mtawaf (slim, zero Go, zero torch)
 FROM rust:1.93-bookworm AS rust-builder
 
 WORKDIR /src/native/mtawaf-rs

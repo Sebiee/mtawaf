@@ -1,12 +1,12 @@
 //! Pure-Rust offline replay loaders and evaluator matching `src/mtawaf/eval/replay.py`
-//! and `src/mtawaf/adapters/{envoy_jsonl,coraza,nginx}.py`.
+//! and `src/mtawaf/adapters/{envoy_jsonl,nginx}.py`.
 
 use crate::normalizer::{
     extract_bearer_principal, extract_hashed_session_id, normalize_route, split_path_query,
 };
 use crate::pipeline::MtawafPipeline;
 use crate::policy::PolicyConfig;
-use crate::schema::{ClientKind, CorazaSignal, RequestEvent};
+use crate::schema::{ClientKind, RequestEvent};
 use ahash::{AHashMap, AHashSet};
 use chrono::DateTime;
 use flate2::read::MultiGzDecoder;
@@ -19,20 +19,6 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-
-const CRS_MIN_ID: i64 = 900_000;
-const CRS_MAX_ID: i64 = 999_999;
-const CRS_SUMMARY_MIN: i64 = 949_000;
-
-static CORAZA_FIELD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\[(\w+) "((?:[^"\\]|\\.)*)"\]"#).unwrap());
-static CORAZA_SCORE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:CRS score|Inbound Anomaly Score Exceeded.*?Total Score:)\s*(\d+)").unwrap()
-});
-static CORAZA_PL_TAG_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"paranoia-level/(\d+)").unwrap());
-static CORAZA_VAR_DATA_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)Matched Data:\s*(.*?)\s+found within\s+([^:]+?):").unwrap());
 
 static LOGFMT_PAIR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"([a-zA-Z0-9_.-]+)="((?:\\.|[^"\\])*)""#).unwrap());
@@ -150,25 +136,6 @@ fn float_field(obj: &Map<String, Value>, keys: &[&str], default: f64) -> f64 {
     default
 }
 
-fn norm_ip(ip: &str) -> &str {
-    let s = ip.trim();
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("::ffff:") {
-        &s[7..]
-    } else {
-        s
-    }
-}
-
-fn norm_match_path(path: &str) -> String {
-    let raw = path.split_once('?').map(|(a, _)| a).unwrap_or(path);
-    let raw = if raw.is_empty() { "/" } else { raw };
-    let mut p = crate::normalizer::percent_decode(raw);
-    while p.len() > 1 && p.ends_with('/') {
-        p.pop();
-    }
-    if p.is_empty() { "/".into() } else { p }
-}
-
 pub fn parse_envoy_record(obj: &Map<String, Value>) -> RequestEvent {
     let ts = parse_ts_value(obj.get("start_time").or_else(|| obj.get("_time")).or_else(|| obj.get("ts")));
 
@@ -255,42 +222,6 @@ pub fn parse_envoy_record(obj: &Map<String, Value>) -> RequestEvent {
         .map(|s| ClientKind::from_str_lossy(&s))
         .unwrap_or(ClientKind::Other);
 
-    let mut coraza = CorazaSignal::default();
-    if let Some(Value::Object(cd)) = obj.get("coraza") {
-        coraza.total_score = cd.get("total_score").and_then(Value::as_i64).unwrap_or(0) as i32;
-        coraza.blocked = cd.get("blocked").and_then(Value::as_bool).unwrap_or(false);
-        coraza.listed_block = cd.get("listed_block").and_then(Value::as_bool).unwrap_or(false);
-        if let Some(Value::Array(arr)) = cd.get("matched_rules") {
-            for item in arr {
-                if let Some(pair) = item.as_array() {
-                    if pair.len() >= 2 {
-                        let rid = pair[0].as_i64().unwrap_or(0);
-                        let msg = match &pair[1] {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        coraza.matched_rules.push((rid, msg));
-                    }
-                }
-            }
-        }
-        if let Some(Value::Array(arr)) = cd.get("tags") {
-            coraza.tags = arr.iter().filter_map(Value::as_str).map(String::from).collect();
-        }
-        if let Some(Value::Array(arr)) = cd.get("paranoia_levels") {
-            coraza.paranoia_levels = arr.iter().filter_map(Value::as_i64).map(|n| n as i32).collect();
-        }
-        if let Some(Value::Array(arr)) = cd.get("matched_vars") {
-            coraza.matched_vars = arr.iter().filter_map(Value::as_str).map(String::from).collect();
-        }
-        if let Some(Value::Array(arr)) = cd.get("matched_data") {
-            coraza.matched_data = arr.iter().filter_map(Value::as_str).map(String::from).collect();
-        }
-        if let Some(Value::Array(arr)) = cd.get("body_errors") {
-            coraza.body_errors = arr.iter().filter_map(Value::as_str).map(String::from).collect();
-        }
-    }
-
     RequestEvent {
         ts,
         client_ip,
@@ -311,7 +242,6 @@ pub fn parse_envoy_record(obj: &Map<String, Value>) -> RequestEvent {
         request_id,
         headers,
         body,
-        coraza,
         client_kind,
         route_template,
         extracted_resource_id,
@@ -319,260 +249,7 @@ pub fn parse_envoy_record(obj: &Map<String, Value>) -> RequestEvent {
     }
 }
 
-#[derive(Default)]
-struct CorazaRec {
-    ts: f64,
-    has_ts: bool,
-    client: String,
-    uri: String,
-    unique_id: String,
-    host: String,
-    rules: Vec<(i64, String)>,
-    tags: Vec<String>,
-    paranoia_levels: Vec<i32>,
-    matched_vars: Vec<String>,
-    matched_data: Vec<String>,
-    body_errors: Vec<String>,
-    listed: bool,
-    blocked: bool,
-    score: i32,
-    has_score: bool,
-}
-
-fn attach_coraza_logs(events: &mut [RequestEvent], coraza_path: &Path) -> Result<(), String> {
-    if !coraza_path.is_file() {
-        return Ok(());
-    }
-    let f = File::open(coraza_path).map_err(|e| format!("open coraza log {}: {e}", coraza_path.display()))?;
-    let reader = BufReader::new(f);
-    let mut by_id: AHashMap<(String, String), CorazaRec> = AHashMap::new();
-
-    for line_r in reader.lines() {
-        let line = line_r.map_err(|e| format!("read coraza log: {e}"))?;
-        let s = line.trim();
-        if s.is_empty() {
-            continue;
-        }
-        let (ts, source, msg) = if s.starts_with('{') {
-            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(s) else {
-                continue;
-            };
-            let ts = parse_ts_value(obj.get("_time").or_else(|| obj.get("ts")));
-            let pod = obj.get("pod").and_then(Value::as_str).unwrap_or("coraza").to_string();
-            let msg = obj
-                .get("_msg")
-                .or_else(|| obj.get("msg"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            (ts, pod, msg)
-        } else {
-            (0.0, "coraza".to_string(), s.to_string())
-        };
-        if !msg.contains("Coraza:") {
-            continue;
-        }
-        let mut fields: AHashMap<String, String> = AHashMap::new();
-        let mut tags: Vec<String> = Vec::new();
-        for caps in CORAZA_FIELD_RE.captures_iter(&msg) {
-            let k = &caps[1];
-            let v = caps[2].replace("\\\"", "\"");
-            if k == "tag" {
-                tags.push(v);
-            } else {
-                fields.insert(k.to_string(), v);
-            }
-        }
-        let (Some(rid_s), Some(uid)) = (fields.get("id"), fields.get("unique_id")) else {
-            continue;
-        };
-        let Ok(rid) = rid_s.parse::<i64>() else {
-            continue;
-        };
-        let rec = by_id.entry((source, uid.clone())).or_default();
-        if !rec.has_ts {
-            rec.ts = ts;
-            rec.has_ts = true;
-        }
-        if rec.client.is_empty() {
-            if let Some(c) = fields.get("client") {
-                rec.client = c.rsplit(',').next().unwrap_or(c).trim().to_string();
-            }
-        }
-        if rec.uri.is_empty() {
-            rec.uri = fields.get("uri").cloned().unwrap_or_else(|| "/".into());
-        }
-        if rec.unique_id.is_empty() {
-            rec.unique_id = uid.clone();
-        }
-        let rule_msg = fields.get("msg").cloned().unwrap_or_default();
-        let data_val = fields.get("data").cloned().unwrap_or_default();
-
-        for tag in tags {
-            if !rec.tags.contains(&tag) {
-                rec.tags.push(tag.clone());
-            }
-            if let Some(caps) = CORAZA_PL_TAG_RE.captures(&tag) {
-                if let Ok(pl) = caps[1].parse::<i32>() {
-                    if !rec.paranoia_levels.contains(&pl) {
-                        rec.paranoia_levels.push(pl);
-                    }
-                }
-            }
-        }
-
-        let m_score = CORAZA_SCORE_RE
-            .captures(&rule_msg)
-            .or_else(|| CORAZA_SCORE_RE.captures(&msg));
-        if rid == 10100 || (10110..10200).contains(&rid) || rid == 949110 {
-            if let Some(sc_c) = m_score {
-                if let Ok(sc) = sc_c[1].parse::<i32>() {
-                    rec.score = rec.score.max(sc);
-                    rec.has_score = true;
-                }
-            }
-            if rec.host.is_empty() && (data_val.contains(':') || data_val.contains('.')) {
-                rec.host = data_val
-                    .split_once(':')
-                    .map(|(h, _)| h)
-                    .unwrap_or(&data_val)
-                    .to_ascii_lowercase();
-            }
-            if (10110..10200).contains(&rid) {
-                rec.blocked = true;
-            }
-        } else if (10001..10100).contains(&rid) {
-            rec.listed = true;
-            rec.blocked = true;
-            rec.rules.push((rid, rule_msg));
-        } else if (10210..10220).contains(&rid) {
-            rec.body_errors.push(rule_msg);
-            if rec.host.is_empty() && !data_val.is_empty() {
-                rec.host = data_val
-                    .split_once(':')
-                    .map(|(h, _)| h)
-                    .unwrap_or(&data_val)
-                    .to_ascii_lowercase();
-            }
-        } else if (CRS_MIN_ID..=CRS_MAX_ID).contains(&rid) && rid < CRS_SUMMARY_MIN {
-            rec.rules.push((rid, rule_msg));
-            if !data_val.is_empty() {
-                rec.matched_data.push(data_val.clone());
-            }
-            if let Some(vd) = CORAZA_VAR_DATA_RE.captures(&msg) {
-                if data_val.is_empty() {
-                    rec.matched_data.push(vd[1].to_string());
-                }
-                rec.matched_vars.push(vd[2].to_string());
-            }
-        }
-        if rec.host.is_empty() {
-            if let Some(hn) = fields.get("hostname") {
-                if !hn.is_empty() && !matches!(hn.as_str(), "127.0.0.1" | "localhost" | "::1") {
-                    rec.host = hn
-                        .split_once(':')
-                        .map(|(h, _)| h)
-                        .unwrap_or(hn)
-                        .to_ascii_lowercase();
-                }
-            }
-        }
-    }
-
-    let mut recs: Vec<CorazaRec> = by_id.into_values().collect();
-    if recs.is_empty() {
-        return Ok(());
-    }
-    for r in &mut recs {
-        if !r.has_score && !r.rules.is_empty() {
-            r.score = (r.rules.len() * 5) as i32;
-        }
-    }
-    let mut by_uid: AHashMap<String, usize> = AHashMap::new();
-    let mut by_key: AHashMap<(String, String), Vec<usize>> = AHashMap::new();
-    let mut ips_set: AHashSet<String> = AHashSet::new();
-    for (idx, r) in recs.iter().enumerate() {
-        if !r.unique_id.is_empty() {
-            by_uid.insert(r.unique_id.clone(), idx);
-        }
-        let client = norm_ip(&r.client).to_string();
-        if !client.is_empty() {
-            ips_set.insert(client.clone());
-        }
-        let (up, _) = split_path_query(if r.uri.is_empty() { "/" } else { &r.uri });
-        by_key.entry((client, norm_match_path(up))).or_default().push(idx);
-    }
-
-    let to_sig = |r: &CorazaRec| CorazaSignal {
-        total_score: r.score,
-        blocked: r.blocked,
-        listed_block: r.listed,
-        matched_rules: r.rules.clone(),
-        tags: r.tags.clone(),
-        paranoia_levels: r.paranoia_levels.clone(),
-        matched_vars: r.matched_vars.clone(),
-        matched_data: r.matched_data.clone(),
-        body_errors: r.body_errors.clone(),
-        pl1_score: 0,
-        evaluated: false,
-    };
-
-    let mut used: Vec<bool> = vec![false; recs.len()];
-    let time_win = 15.0_f64;
-    for ev in events.iter_mut() {
-        if !ev.request_id.is_empty() {
-            if let Some(&idx) = by_uid.get(&ev.request_id) {
-                if !used[idx] {
-                    ev.coraza = to_sig(&recs[idx]);
-                    used[idx] = true;
-                    continue;
-                }
-            }
-        }
-        if !ips_set.contains(&ev.client_ip) && !ev.client_ip.contains(',') && !ev.client_ip.contains(':') {
-            continue;
-        }
-        let norm_p = norm_match_path(&ev.path);
-        let ev_host = ev.host.to_ascii_lowercase();
-        let mut best: Option<(usize, f64)> = None;
-        for part in ev.client_ip.split(',') {
-            let ip = norm_ip(part);
-            if ip.is_empty() {
-                continue;
-            }
-            let Some(cands) = by_key.get(&(ip.to_string(), norm_p.clone())) else {
-                continue;
-            };
-            for &idx in cands {
-                if used[idx] {
-                    continue;
-                }
-                let r = &recs[idx];
-                if !r.host.is_empty()
-                    && !matches!(r.host.as_str(), "127.0.0.1" | "localhost" | "::1")
-                    && !ev_host.is_empty()
-                    && r.host != ev_host
-                {
-                    continue;
-                }
-                let dt = (r.ts - ev.ts).abs();
-                if dt <= time_win && best.map_or(true, |(_, bdt)| dt < bdt) {
-                    best = Some((idx, dt));
-                }
-            }
-        }
-        if let Some((idx, _)) = best {
-            ev.coraza = to_sig(&recs[idx]);
-            used[idx] = true;
-        }
-    }
-    Ok(())
-}
-
-pub fn load_jsonl_events(
-    access_path: &Path,
-    coraza_path: Option<&Path>,
-) -> Result<Vec<RequestEvent>, String> {
+pub fn load_jsonl_events(access_path: &Path) -> Result<Vec<RequestEvent>, String> {
     let f = File::open(access_path).map_err(|e| format!("open {}: {e}", access_path.display()))?;
     let reader = BufReader::with_capacity(64 * 1024, f);
     let mut events = Vec::new();
@@ -587,9 +264,6 @@ pub fn load_jsonl_events(
         if let Some(obj) = val.as_object() {
             events.push(parse_envoy_record(obj));
         }
-    }
-    if let Some(cp) = coraza_path {
-        attach_coraza_logs(&mut events, cp)?;
     }
     events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     Ok(events)
@@ -846,7 +520,7 @@ pub fn evaluate_replay(
             } else if ev.status == 404 {
                 *w_404.entry(k.clone()).or_insert(0) += 1;
             }
-            if matches!(ev.status, 401 | 422) || ev.coraza.blocked || ev.coraza.listed_block {
+            if matches!(ev.status, 401 | 422) {
                 *w_bad.entry(k).or_insert(0) += 1;
             }
         }
@@ -866,7 +540,7 @@ pub fn evaluate_replay(
         }
         let mut clean_warmup: Vec<RequestEvent> = warmup_evs
             .into_iter()
-            .filter(|ev| ev.client_kind.is_trusted() && ev.status < 400 && !(ev.coraza.blocked || ev.coraza.listed_block))
+            .filter(|ev| ev.client_kind.is_trusted() && ev.status < 400)
             .collect();
         if verbose {
             eprintln!(
@@ -984,7 +658,7 @@ pub fn evaluate_replay(
                 *regular_patterns
                     .entry((ev.host.clone(), dec.route_template.clone(), codes))
                     .or_insert(0) += 1;
-            } else if !(ev.coraza.blocked || ev.coraza.listed_block) {
+            } else {
                 new_findings_count += 1;
                 let entry = grouped_other
                     .entry((dec.intended_tier.as_str().to_string(), ev.client_ip.clone(), ev.host.clone(), codes))
@@ -1039,7 +713,7 @@ pub fn evaluate_replay(
             "other": tier_by_kind[2],
         },
         "top_reason_codes": top_reasons,
-        "new_detections_beyond_coraza_pl1": new_findings_count,
+        "new_detections": new_findings_count,
         "regular_or_internal_flagged": regular_fp_count,
         "top_regular_flagged": top_reg.into_iter().map(|((h, rt, cs), cnt)| json!({
             "host": h, "route": rt, "reasons": cs, "count": cnt,

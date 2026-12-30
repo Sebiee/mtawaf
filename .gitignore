@@ -14,7 +14,6 @@ build/
 *.onnx.data
 *.mmdb
 *.so
-src/mtawaf/engines/libcoraza_crs.h
 data/geoip/
 data/benchmarks/
 models/

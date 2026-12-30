@@ -584,7 +584,7 @@ pub fn has_only_benign_standard_headers(event: &RequestEvent) -> bool {
     true
 }
 
-pub fn should_inspect_leaf(zone: &str, value: &str, event: &RequestEvent) -> bool {
+pub fn should_inspect_leaf(zone: &str, value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
@@ -597,21 +597,9 @@ pub fn should_inspect_leaf(zone: &str, value: &str, event: &RequestEvent) -> boo
         return true;
     }
     if zone.contains("User-Agent") {
-        if event.coraza.total_score > 0
-            && event
-                .coraza
-                .matched_vars
-                .iter()
-                .any(|v| v.to_ascii_lowercase().contains("user-agent"))
-        {
-            return true;
-        }
         return UA_EXPLOIT_RE.is_match(value);
     }
     if zone.contains("Referer") {
-        if event.coraza.total_score > 0 {
-            return true;
-        }
         let vl = value.to_ascii_lowercase();
         return value.contains("..")
             || value.contains("--")
@@ -629,9 +617,6 @@ pub fn should_inspect_leaf(zone: &str, value: &str, event: &RequestEvent) -> boo
             || MULTIWORD_SQL_KW_RE.is_match(value);
     }
     if zone.eq_ignore_ascii_case("request_headers:authorization") {
-        if event.coraza.total_score > 0 {
-            return true;
-        }
         let trimmed = value.trim();
         let tok = match trimmed.split_once(|c: char| c.is_ascii_whitespace()) {
             Some((scheme, rest))
@@ -668,11 +653,6 @@ pub fn should_inspect_leaf(zone: &str, value: &str, event: &RequestEvent) -> boo
     if PURE_WORD_RE.is_match(value) {
         return false;
     }
-    let has_payload_crs = (event.coraza.matched_rules.is_empty() && event.coraza.total_score > 0)
-        || event.coraza.matched_rules.iter().any(|(rid, _)| *rid >= 930_000);
-    if has_payload_crs {
-        return true;
-    }
     if SAFE_NO_SCHEME_PATH_RE.is_match(value) || BASE64_TOKEN_RE.is_match(value) {
         return false;
     }
@@ -701,7 +681,6 @@ pub fn should_inspect_leaf(zone: &str, value: &str, event: &RequestEvent) -> boo
 fn leaf_priority(zone: &str, value: &str) -> (u8, usize) {
     let tier = if zone.starts_with("JSON_KEY:")
         || zone.starts_with("MULTIPART_FILENAME:")
-        || zone.starts_with("CORAZA_DATA")
         || MUST_INSPECT_RE.is_match(value)
     {
         4
@@ -933,18 +912,11 @@ impl PayloadMlEngine {
         if !self.enabled {
             return (0.0, Vec::new(), false);
         }
-        if event.coraza.listed_block
-            || (event.coraza.blocked && event.coraza.matched_rules.is_empty())
-        {
-            return (0.0, Vec::new(), false);
-        }
         if is_static_asset(&event.method, &event.path, &event.query) {
             return (0.0, Vec::new(), false);
         }
         let eff_body = body_override.unwrap_or(event.body.as_str());
-        if event.coraza.total_score == 0
-            && event.coraza.matched_rules.is_empty()
-            && event.query.is_empty()
+        if event.query.is_empty()
             && eff_body.is_empty()
             && has_only_benign_standard_headers(event)
             && !has_suspect_path_chars(&event.path)
@@ -956,7 +928,7 @@ impl PayloadMlEngine {
         let leaves = extract_payload_leaves(event, 64, body_override);
         let mut candidates: Vec<(String, String)> = leaves
             .into_iter()
-            .filter(|(z, v)| should_inspect_leaf(z, v, event))
+            .filter(|(z, v)| should_inspect_leaf(z, v))
             .collect();
         if candidates.is_empty() {
             return (0.0, Vec::new(), true);

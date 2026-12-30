@@ -6,7 +6,7 @@ import random
 
 from mtawaf.geo import GeoInfo, StaticGeoResolver
 from mtawaf.normalizer import normalize_route
-from mtawaf.schema import CorazaSignal, RequestEvent
+from mtawaf.schema import RequestEvent
 
 _JA4_CHROME = "t13d1516h2_8daaf6152771_e5627efa2ab1"
 _JA4_FIREFOX = "t13d1715h2_5b57614c22b0_3d5424432f57"
@@ -49,7 +49,6 @@ def _make_ev(
     ja4: str = _JA4_CHROME,
     actor_id: str | None = None,
     body: str = "",
-    coraza: CorazaSignal | None = None,
     client_kind: str = "regular",
     label: str = "benign",
     attack_type: str | None = None,
@@ -67,7 +66,6 @@ def _make_ev(
         tls_ja4=ja4,
         actor_id=actor_id,
         body=body,
-        coraza=coraza or CorazaSignal(),
         client_kind=client_kind,
         route_template=rt,
         extracted_resource_id=rid,
@@ -105,7 +103,6 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
                 "POST",
                 "/tickets/reply",
                 body='{"body":"In PostgreSQL, UNION ALL SELECT is faster than UNION SELECT for this report."}',
-                coraza=CorazaSignal(total_score=5, matched_rules=[(942100, "SQL Injection")], tags=["attack-sqli"], paranoia_levels=[1]),
                 label="benign",
             )
         )
@@ -116,7 +113,6 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
                 "POST",
                 "/portal/home",
                 body="appForm:manageUsers:section=./views/dashboard.xhtml",
-                coraza=CorazaSignal(total_score=5, matched_rules=[(941130, "XSS Filter")], tags=["attack-xss"], paranoia_levels=[1]),
                 label="benign",
             )
         )
@@ -129,7 +125,7 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
         ("q=..%252f..%252fetc%252fpasswd", [(930100, "LFI PL1")], ["attack-lfi"], [1], 5),
     ]
     for i in range(40):
-        q, rules, tags, pls, sc = train_attacks[i % len(train_attacks)]
+        q, _rules, _tags, _pls, sc = train_attacks[i % len(train_attacks)]
         train_events.append(
             _make_ev(
                 t0 + 2000.0 + i * 5.0,
@@ -137,7 +133,6 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
                 "GET",
                 "/search",
                 query=q,
-                coraza=CorazaSignal(total_score=sc, blocked=(sc >= 5), matched_rules=rules, tags=tags, paranoia_levels=pls, matched_data=[q]),
                 client_kind="other",
                 label="attack",
                 attack_type="l7_bypass" if sc < 5 else "l7_pl1",
@@ -160,7 +155,7 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
             test_events.append(_make_ev(ts + 8, ip, "GET", "/whats-new", status=200, bytes_sent=19200, ja4=ja4, actor_id=actor, label="benign"))
             test_events.append(_make_ev(ts + 16, ip, "POST", f"/forms/{200 + step}", status=200, bytes_sent=3800, ja4=ja4, actor_id=actor, body='{"comment":"Quarterly update looks clean."}', label="benign"))
 
-    # 2. Hard negatives: SQL-in-docs & RichFaces .xhtml (noisy CRS PL1/PL2 FPs)
+    # 2. Hard negatives: SQL-in-docs & RichFaces .xhtml (noisy signature-rule FPs)
     for i in range(10):
         ts = t1 + 1200.0 + i * 15.0
         test_events.append(
@@ -171,7 +166,6 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
                 "/tickets/reply",
                 actor_id="alice_22@example.org",
                 body='{"body":"Documentation note: avoid string concatenation; use prepared statements instead of SELECT * FROM users."}',
-                coraza=CorazaSignal(total_score=5, matched_rules=[(942100, "SQL Injection")], tags=["attack-sqli"], paranoia_levels=[1]),
                 label="benign",
                 attack_type="hard_neg_docs",
             )
@@ -184,7 +178,6 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
                 "/portal/home",
                 actor_id="alice_24@example.org",
                 body="appForm:manageUsers:section=./views/reports.xhtml",
-                coraza=CorazaSignal(total_score=5, matched_rules=[(941130, "XSS Filter")], tags=["attack-xss"], paranoia_levels=[1]),
                 label="benign",
                 attack_type="hard_neg_xhtml",
             )
@@ -195,7 +188,7 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
     test_events.append(_make_ev(t1 + 2000.0, "198.51.100.25", "GET", "/whats-new", ja4=_JA4_FIREFOX, actor_id=vpn_actor, label="benign"))
     test_events.append(_make_ev(t1 + 2900.0, "203.0.113.50", "GET", "/whats-new", ja4=_JA4_FIREFOX, actor_id=vpn_actor, label="benign", attack_type="hard_neg_vpn"))
 
-    # 4. L7 exploits caught by Coraza PL1 (baseline)
+    # 4. Plain L7 exploits (caught by any signature rule set)
     pl1_payloads = [
         "1' UNION SELECT username,password FROM users--",
         "<script>alert(document.cookie)</script>",
@@ -212,14 +205,13 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
                 "/search",
                 query=f"q={p}",
                 ja4=_JA4_CURL,
-                coraza=CorazaSignal(total_score=10, blocked=True, matched_rules=[(942100, "SQLi"), (949110, "Inbound Anomaly")], tags=["attack-sqli"], paranoia_levels=[1], matched_data=[p]),
                 client_kind="other",
                 label="attack",
                 attack_type="l7_pl1_blocked",
             )
         )
 
-    # 5. L7 obfuscated exploits bypassing Coraza PL1 (only PL2/PL3 score 3-4 -> NOT blocked by PL1!)
+    # 5. Obfuscated L7 exploits that bypass plain signature rules
     pl2_bypasses = [
         ("1'/*!50000UnIoN*//*!50000SeLeCt*/1,@@version,3--", [(942430, "Restricted SQL Char Anomaly")], ["attack-sqli", "paranoia-level/2"], [2], 3),
         ("<svg/onload=confirm`1`>", [(941320, "XSS PL2")], ["attack-xss", "paranoia-level/2"], [2], 4),
@@ -227,7 +219,7 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
         ("{{7*7}}{{self._TemplateReference__context}}", [(934100, "Node/Template Injection PL2")], ["attack-injection", "paranoia-level/2"], [2], 3),
     ]
     for i in range(16):
-        p, rules, tags, pls, sc = pl2_bypasses[i % len(pl2_bypasses)]
+        p, _rules, _tags, _pls, sc = pl2_bypasses[i % len(pl2_bypasses)]
         test_events.append(
             _make_ev(
                 t1 + 3200.0 + i * 4.0,
@@ -236,14 +228,13 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
                 "/api/v1/query",
                 query=f"expr={p}",
                 ja4=_JA4_PYTHON,
-                coraza=CorazaSignal(total_score=sc, blocked=False, matched_rules=rules, tags=tags, paranoia_levels=pls, matched_data=[p]),
                 client_kind="other",
                 label="attack",
                 attack_type="l7_pl2_bypass",
             )
         )
 
-    # 6. Slow IDOR enumeration (Coraza score = 0)
+    # 6. Slow IDOR enumeration (no payload signal)
     for idx in range(25):
         test_events.append(
             _make_ev(
@@ -260,7 +251,7 @@ def build_synthetic_streams(seed: int = 42) -> tuple[StaticGeoResolver, list[Req
             )
         )
 
-    # 7. Credential stuffing + 404 path fuzzing (Coraza score = 0)
+    # 7. Credential stuffing + 404 path fuzzing (no payload signal)
     for idx in range(22):
         test_events.append(
             _make_ev(

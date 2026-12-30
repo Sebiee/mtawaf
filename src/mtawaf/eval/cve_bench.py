@@ -1,4 +1,4 @@
-"""Blind Day-0 CVE & benign-twin holdout benchmark (Coraza score=0)."""
+"""Blind Day-0 CVE & benign-twin holdout benchmark."""
 
 from __future__ import annotations
 
@@ -93,7 +93,7 @@ def _warmup_baseline(pipe: MtawafPipeline, t0: float) -> None:
 
 
 def run_cve_benchmark(payload_model_path: str | None = None) -> dict[str, Any]:
-    """Run blind Day-0 CVE holdout + benign twin suite (Coraza score=0)."""
+    """Run blind Day-0 CVE holdout + benign twin suite."""
     geo_entries = {
         **{f"198.51.100.{n}": GeoInfo(country="US", city="Austin", lat=30.267, lon=-97.743, asn=64500, org="ExampleNet") for n in range(1, 6)},
         "203.0.113.99": GeoInfo(country="NL", city="Amsterdam", lat=52.367, lon=4.904, asn=49981, org="WorldStream", is_vpn_or_dc=True),
@@ -117,7 +117,7 @@ def run_cve_benchmark(payload_model_path: str | None = None) -> dict[str, Any]:
     t0 = 1766700000.0
     _warmup_baseline(pipe, t0)
 
-    # 14 Day-0 CVE attack simulations (Coraza total_score=0)
+    # 14 Day-0 CVE attack simulations (no signature-rule signal)
     attack_cases: list[tuple[str, list[RequestEvent]]] = [
         ("1. React2Shell (CVE-2025-55182) raw multipart", [RequestEvent(
             ts=t0 + 600, client_ip="203.0.113.10", host="app.example.com",
@@ -341,7 +341,7 @@ def run_cve_benchmark(payload_model_path: str | None = None) -> dict[str, Any]:
 
 def format_cve_benchmark_report(rep: dict[str, Any]) -> str:
     lines = [
-        "=== mtawaf Blind Day-0 CVE Holdout Benchmark (Coraza score=0) ===",
+        "=== mtawaf Blind Day-0 CVE Holdout Benchmark ===",
         f"Day-0 CVEs detected : {rep['attacks_detected']}/{rep['attacks_total']}",
         f"Benign twins FP     : {rep['benign_fps']}/{rep['benign_total']} ({100.0 * rep['benign_fps'] / max(1, rep['benign_total']):.2f}%)",
         "",

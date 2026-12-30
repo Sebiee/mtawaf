@@ -2,8 +2,8 @@ use crate::active_defense::ActiveDefenseEngine;
 use crate::backtest::{DecisionSnapshot, HistoricalBacktestGate};
 use crate::capability::CapabilityTracker;
 use crate::cohort::CohortCampaignEngine;
-use crate::coraza::{EmbeddedCorazaConfig, EmbeddedCorazaEngine};
-use crate::crs_abuse::{BurstAbuseTracker, CrsDisambiguator, RouteBaselineStore, CORAZA_HIT_SCORE};
+use crate::body_limits::BodyLimits;
+use crate::burst_abuse::{BurstAbuseTracker, RouteBaselineStore, ATTACK_HIT_SCORE};
 use crate::geo::{MaxMindGeoResolver, StaticGeoResolver, DEFAULT_VPN_DC_ASNS};
 use crate::normalizer::{
     decompress_bounded, extract_bearer_principal, extract_hashed_session_id, is_static_asset, normalize_route,
@@ -11,7 +11,7 @@ use crate::normalizer::{
 use crate::payload_ml::{PayloadMlConfig, PayloadMlEngine};
 use crate::policy::{apply_exceptions, combine_decision, parse_yaml_section, reason_capability_key, PolicyConfig};
 use crate::protocol::ProtocolEnvelopeEngine;
-use crate::schema::{ClientKind, CorazaSignal, Decision, DecisionExplain, DecisionTier, GeoInfo, Reason, RequestEvent};
+use crate::schema::{ClientKind, Decision, DecisionExplain, DecisionTier, GeoInfo, Reason, RequestEvent};
 use crate::sqlite::{DbOp, StateDb};
 use crate::summarizer::{AsyncCampaignSummarizer, CampaignBrief};
 use crate::ueba::{HostModel, UebaEngine, UebaStore};
@@ -27,7 +27,6 @@ use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
@@ -49,24 +48,6 @@ struct GeoSectionConfig {
     city_mmdb: Option<String>,
     asn_mmdb: Option<String>,
     vpn_datacenter_asns: Option<Vec<u32>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct CrsSectionConfig {
-    model_dir: Option<String>,
-    gbdt_model_path: Option<String>,
-}
-
-impl CrsSectionConfig {
-    fn resolved_model_dir(&self) -> String {
-        self.model_dir
-            .as_deref()
-            .or(self.gbdt_model_path.as_deref())
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    }
 }
 
 #[inline]
@@ -143,8 +124,8 @@ pub struct PrecomputedSignals {
     pub payload_score: f64,
     pub payload_reasons: Vec<Reason>,
     pub payload_inspected: bool,
-    pub embedded_status: Option<i32>,
-    pub embedded_reasons: Vec<Reason>,
+    pub body_limit_status: Option<i32>,
+    pub body_limit_reasons: Vec<Reason>,
 }
 
 #[derive(Default)]
@@ -175,15 +156,13 @@ pub struct MtawafPipeline {
     pub geo: Arc<GeoBackend>,
     pub db: Arc<StateDb>,
     pub route_baselines: Arc<RouteBaselineStore>,
-    pub crs_disambiguator: ArcSwap<CrsDisambiguator>,
-    pub crs_model_dir: Mutex<String>,
     pub capability_tracker: Arc<CapabilityTracker>,
     pub burst_tracker: Arc<BurstAbuseTracker>,
     pub payload_engine: ArcSwap<PayloadMlEngine>,
     pub ueba_store: Arc<UebaStore>,
     pub ueba_engine: Arc<UebaEngine>,
     pub protocol_engine: Arc<ProtocolEnvelopeEngine>,
-    pub embedded_coraza: ArcSwap<Option<Arc<EmbeddedCorazaEngine>>>,
+    pub body_limits: ArcSwap<BodyLimits>,
     pub active_defense: Arc<ActiveDefenseEngine>,
     pub backtest_gate: Arc<HistoricalBacktestGate>,
     pub cohort_engine: Arc<CohortCampaignEngine>,
@@ -234,17 +213,9 @@ impl MtawafPipeline {
             }
         }
 
-        let crs_cfg: CrsSectionConfig = parse_yaml_section(cfg.crs_abuse.as_ref());
-        let crs_model_dir = crs_cfg.resolved_model_dir();
-        let crs_dis = if !crs_model_dir.is_empty() && Path::new(&crs_model_dir).exists() {
-            CrsDisambiguator::load_bundle(&crs_model_dir, Arc::clone(&route_baselines))?
-        } else {
-            CrsDisambiguator::new(Arc::clone(&route_baselines), None, String::new())
-        };
-
         let capability_tracker = Arc::new(CapabilityTracker::new(cfg.capability.as_ref()));
         let burst_tracker = Arc::new(BurstAbuseTracker::new(
-            cfg.crs_abuse.as_ref(),
+            cfg.burst_abuse.as_ref(),
             Arc::clone(&route_baselines),
             100_000,
             10_000,
@@ -258,12 +229,7 @@ impl MtawafPipeline {
 
         let protocol_engine = Arc::new(ProtocolEnvelopeEngine::from_yaml(cfg.protocol.as_ref()));
 
-        let emb_cfg = EmbeddedCorazaConfig::from_yaml(cfg.embedded_coraza.as_ref());
-        let embedded_coraza = if emb_cfg.enabled {
-            Some(Arc::new(EmbeddedCorazaEngine::from_config(&emb_cfg, None)?))
-        } else {
-            None
-        };
+        let body_limits = BodyLimits::from_yaml(cfg.body_limits.as_ref());
 
         let active_defense = Arc::new(ActiveDefenseEngine::from_yaml(cfg.active_defense.as_ref(), Some(&db))?);
 
@@ -323,15 +289,13 @@ impl MtawafPipeline {
             geo,
             db,
             route_baselines,
-            crs_disambiguator: ArcSwap::from_pointee(crs_dis),
-            crs_model_dir: Mutex::new(crs_model_dir),
             capability_tracker,
             burst_tracker,
             payload_engine: ArcSwap::from(payload_engine),
             ueba_store,
             ueba_engine,
             protocol_engine,
-            embedded_coraza: ArcSwap::from_pointee(embedded_coraza),
+            body_limits: ArcSwap::from_pointee(body_limits),
             active_defense,
             backtest_gate,
             cohort_engine,
@@ -430,9 +394,7 @@ impl MtawafPipeline {
                     hm.observe_envelope(&ev.method, &ev.route_template, &ev.headers, ev.body.len());
                 }
             }
-            if ev.status < 400
-                && !(ev.coraza.blocked || ev.coraza.listed_block)
-                && !is_static_asset(&ev.method, &ev.path, &ev.query)
+            if ev.status < 400 && !is_static_asset(&ev.method, &ev.path, &ev.query)
             {
                 self.backtest_gate.record_benign(ev);
             }
@@ -442,22 +404,22 @@ impl MtawafPipeline {
         }
     }
 
-    fn update_earned_trust(&self, event: &RequestEvent, intended: DecisionTier, eff_crs: Option<i32>) {
+    fn update_earned_trust(&self, event: &RequestEvent, intended: DecisionTier, attack_signal: Option<i32>) {
         if event.client_kind == ClientKind::Internal || is_static_asset(&event.method, &event.path, &event.query) {
             return;
         }
         let sh = earned_shard(&event.client_ip, &event.host);
         let key = (event.client_ip.clone(), event.host.to_ascii_lowercase());
-        let crs_val = eff_crs.unwrap_or(event.coraza.total_score);
+        let attack_val = attack_signal.unwrap_or(0);
         let is_param_404 = event.status == 404
             && !event.extracted_resource_id.is_empty()
-            && crs_val == 0
+            && attack_val == 0
             && intended == DecisionTier::Allow
             && (self.burst_tracker.has_route_creation(&event.client_ip, &event.route_template, event.ts)
                 || self.capability_tracker.has_any_family_capability(event));
 
         let is_bad = (matches!(event.status, 401 | 403 | 404 | 422) && !is_param_404)
-            || crs_val > 0
+            || attack_val > 0
             || intended != DecisionTier::Allow;
 
         if !is_bad && (200..300).contains(&event.status) {
@@ -498,11 +460,12 @@ impl MtawafPipeline {
         }
     }
 
-    fn split_embedded_reasons(emb_rs: &[Reason]) -> (f64, f64) {
+    /// Body-limit reasons at reject strength drive the body score; weaker (log) ones join the protocol score.
+    fn split_body_limit_reasons(rs: &[Reason]) -> (f64, f64) {
         let mut waf_body_sc = 0.0_f64;
         let mut static_sc = 0.0_f64;
-        for r in emb_rs {
-            if matches!(r.code.as_ref(), "PROTOCOL_BODY_LIMIT_EXCEEDED" | "PROTOCOL_MALFORMED_BODY") && r.score >= 0.90 {
+        for r in rs {
+            if r.code.as_ref() == "PROTOCOL_BODY_LIMIT_EXCEEDED" && r.score >= 0.90 {
                 waf_body_sc = waf_body_sc.max(r.score);
             } else {
                 static_sc = static_sc.max(r.score);
@@ -511,41 +474,23 @@ impl MtawafPipeline {
         (waf_body_sc, static_sc)
     }
 
-    fn compute_effective_crs(
-        &self,
-        event: &RequestEvent,
-        crs_score: f64,
-        payload_score: f64,
-        hard_p: f64,
-        soft_p: f64,
-        _had_env_dev: bool,
-    ) -> i32 {
-        let raw = event.coraza.total_score;
-        if raw <= 0 {
-            if !event.client_kind.is_trusted() {
-                let cfg = self.cfg.load();
-                let nat = payload_score.max(hard_p).max(soft_p);
-                if nat >= cfg.alert_score_threshold {
-                    return 5;
-                } else if nat >= cfg.watch_score_threshold {
-                    return 4;
-                } else if payload_score >= 0.17 || soft_p >= cfg.watch_score_threshold {
-                    return 3;
-                }
-            }
+    /// Attack weight (0-5) of a request for the burst window and earned trust,
+    /// from mtawaf's own payload and protocol scores. Trusted clients always get 0.
+    fn compute_attack_signal(&self, event: &RequestEvent, payload_score: f64, hard_p: f64, soft_p: f64) -> i32 {
+        if event.client_kind.is_trusted() {
             return 0;
         }
-        if event.coraza.blocked || event.coraza.listed_block {
-            return raw;
+        let cfg = self.cfg.load();
+        let nat = payload_score.max(hard_p).max(soft_p);
+        if nat >= cfg.alert_score_threshold {
+            5
+        } else if nat >= cfg.watch_score_threshold {
+            4
+        } else if payload_score >= 0.17 || soft_p >= cfg.watch_score_threshold {
+            3
+        } else {
+            0
         }
-        if !(crs_score > 0.20 || payload_score >= 0.25) {
-            return 0;
-        }
-        let rids: Vec<i32> = event.coraza.matched_rules.iter().map(|&(r, _)| r as i32).collect();
-        let fp_prior = self.route_baselines.known_fp_ratio(&event.host, &event.route_template, &rids);
-        let weighted = (raw as f64 * (1.0 - 0.85 * fp_prior)).round_ties_even() as i32;
-        let floor = if crs_score >= self.cfg.load().alert_score_threshold { 1 } else { 0 };
-        weighted.max(floor)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -553,7 +498,6 @@ impl MtawafPipeline {
         &self,
         event: &RequestEvent,
         prev_route: &str,
-        crs_score: f64,
         burst_score: f64,
         ueba_score: f64,
         payload_score: f64,
@@ -583,7 +527,6 @@ impl MtawafPipeline {
         let (mut enforced, mut intended, mut risk_score) = combine_decision(
             &eff_cfg,
             event,
-            crs_score,
             burst_score,
             ueba_score,
             payload_score,
@@ -604,7 +547,6 @@ impl MtawafPipeline {
                 &eff_cfg,
                 event,
                 prev_route,
-                crs_score,
                 burst_score,
                 ueba_score,
                 payload_score,
@@ -648,28 +590,10 @@ impl MtawafPipeline {
         total_raw_body_len: Option<usize>,
     ) -> PrecomputedSignals {
         let (decompressed_body, decompressed_ok) = self.protocol_engine.try_decompress_body(event);
-        let mut embedded_status = None;
-        let mut embedded_reasons = Vec::new();
-
-        if !(event.coraza.evaluated
-            || event.coraza.total_score > 0
-            || !event.coraza.matched_rules.is_empty()
-            || event.coraza.blocked
-            || event.coraza.listed_block)
-        {
-            if let Some(ref emb) = *self.embedded_coraza.load().as_ref() {
-                if emb.is_enabled() {
-                    let (cz_sig, est, ers) = emb.evaluate(
-                        event,
-                        total_raw_body_len,
-                        decompressed_body.as_deref(),
-                    );
-                    event.coraza = cz_sig;
-                    embedded_status = est;
-                    embedded_reasons = ers;
-                }
-            }
-        }
+        let (body_limit_status, body_limit_reasons) =
+            self.body_limits
+                .load()
+                .check(event, total_raw_body_len, decompressed_body.as_deref());
         let pe = self.payload_engine.load();
         let (payload_score, payload_reasons, payload_inspected) =
             pe.score_detailed(event, decompressed_body.as_deref());
@@ -679,8 +603,8 @@ impl MtawafPipeline {
             payload_score,
             payload_reasons,
             payload_inspected,
-            embedded_status,
-            embedded_reasons,
+            body_limit_status,
+            body_limit_reasons,
         }
     }
 
@@ -703,15 +627,6 @@ impl MtawafPipeline {
             Some(p) => p,
             None => self.precompute_request_signals(event, None),
         };
-        let (recent_4xx_rate, recent_crs_hits) = self.burst_tracker.peek_stats(&event.client_ip, event.ts);
-        let crs_dis = self.crs_disambiguator.load();
-        let (crs_score, crs_reasons) = crs_dis.score(
-            event,
-            recent_4xx_rate,
-            recent_crs_hits,
-            pre.payload_score,
-            pre.payload_inspected,
-        );
         let host_5xx_rate = self.ueba_store.get_host_model(&event.host).read().baseline_5xx_rate();
         let (burst_score, burst_reasons) = self.burst_tracker.peek_burst_score(
             event,
@@ -724,22 +639,22 @@ impl MtawafPipeline {
             let hm_arc = self.ueba_store.get_host_model(&event.host);
             let hm = hm_arc.read();
             self.protocol_engine
-                .score_request(event, &hm, pre.payload_score, crs_score, pre.decompressed_ok)
+                .score_request(event, &hm, pre.payload_score, pre.decompressed_ok)
         };
         let mut waf_body_sc = 0.0;
-        if !pre.embedded_reasons.is_empty() {
-            let (wb, st) = Self::split_embedded_reasons(&pre.embedded_reasons);
+        if !pre.body_limit_reasons.is_empty() {
+            let (wb, st) = Self::split_body_limit_reasons(&pre.body_limit_reasons);
             waf_body_sc = wb;
             hard_p = hard_p.max(st);
-            proto_reasons.extend(pre.embedded_reasons);
+            proto_reasons.extend(pre.body_limit_reasons);
         }
 
-        let eff_crs = self.compute_effective_crs(event, crs_score, pre.payload_score, hard_p, soft_p, had_env_dev);
+        let attack_signal = self.compute_attack_signal(event, pre.payload_score, hard_p, soft_p);
         event.last_had_env_dev = Some(had_env_dev);
-        event.last_eff_crs = Some(eff_crs);
+        event.last_attack_signal = Some(attack_signal);
         if !event.request_id.is_empty() {
             let sh = req_corr_shard(&event.request_id);
-            self.req_corr[sh].lock().put(event.request_id.clone(), (had_env_dev, eff_crs));
+            self.req_corr[sh].lock().put(event.request_id.clone(), (had_env_dev, attack_signal));
         }
 
         let (q_score, q_reasons) = self.active_defense.check_quarantine(event);
@@ -749,8 +664,7 @@ impl MtawafPipeline {
         let (cap_score, cap_reasons) = self.capability_tracker.score_request(event);
 
         let mut reasons = Vec::with_capacity(
-            crs_reasons.len()
-                + burst_reasons.len()
+            burst_reasons.len()
                 + pre.payload_reasons.len()
                 + ueba_reasons.len()
                 + proto_reasons.len()
@@ -759,7 +673,6 @@ impl MtawafPipeline {
                 + cm_reasons.len()
                 + cap_reasons.len(),
         );
-        reasons.extend(crs_reasons);
         reasons.extend(burst_reasons);
         reasons.extend(pre.payload_reasons);
         reasons.extend(ueba_reasons);
@@ -772,7 +685,6 @@ impl MtawafPipeline {
         let (mut enforced, mut intended, risk_score, reasons, mut explain, eff_cfg) = self.finalize_decision(
             event,
             &prev_route,
-            crs_score,
             burst_score,
             ueba_score,
             pre.payload_score,
@@ -787,8 +699,8 @@ impl MtawafPipeline {
             waf_body_sc,
         );
         if intended == DecisionTier::StepUp
-            && crs_score
-                .max(pre.payload_score)
+            && pre
+                .payload_score
                 .max(hard_p)
                 .max(waf_body_sc)
                 .max(cap_score)
@@ -815,10 +727,6 @@ impl MtawafPipeline {
             client_kind: event.client_kind,
             actor_id: event.actor_id.clone(),
             prev_route,
-            coraza_total_score: event.coraza.total_score,
-            coraza_blocked: event.coraza.blocked,
-            coraza_listed_block: event.coraza.listed_block,
-            crs_score,
             burst_score,
             ueba_score,
             payload_score: pre.payload_score,
@@ -834,9 +742,7 @@ impl MtawafPipeline {
                 .iter()
                 .map(|r| (r.engine.clone(), r.code.clone(), r.score))
                 .collect(),
-            is_benign: !(event.coraza.blocked || event.coraza.listed_block)
-                && event.client_kind.is_trusted()
-                && intended == DecisionTier::Allow,
+            is_benign: event.client_kind.is_trusted() && intended == DecisionTier::Allow,
             enforced_tier: enforced,
             intended_tier: intended,
         };
@@ -858,7 +764,6 @@ impl MtawafPipeline {
             tier: enforced,
             intended_tier: intended,
             risk_score,
-            crs_score,
             burst_score,
             ueba_score,
             payload_score: pre.payload_score,
@@ -882,8 +787,6 @@ impl MtawafPipeline {
             trace_id: event.trace_id.clone(),
             raw_path: event.path.clone(),
             raw_query: event.query.clone(),
-            coraza_rules: event.coraza.matched_rules.iter().map(|&(r, _)| r).collect(),
-            coraza_matched_data: event.coraza.matched_data.first().cloned().unwrap_or_default(),
             explain,
         }
     }
@@ -910,7 +813,7 @@ impl MtawafPipeline {
         };
 
         let inline_env_dev = event.last_had_env_dev.take();
-        let inline_eff_crs = event.last_eff_crs.take();
+        let inline_attack_signal = event.last_attack_signal.take();
         let popped = if !event.request_id.is_empty() {
             let sh = req_corr_shard(&event.request_id);
             self.req_corr[sh].lock().pop(&event.request_id)
@@ -918,13 +821,13 @@ impl MtawafPipeline {
             None
         };
         let had_env_dev = inline_env_dev.or_else(|| popped.map(|p| p.0)).unwrap_or(false);
-        let mut eff_crs = inline_eff_crs.or_else(|| popped.map(|p| p.1));
-        if eff_crs.unwrap_or(0) == 0
+        let mut attack_signal = inline_attack_signal.or_else(|| popped.map(|p| p.1));
+        if attack_signal.unwrap_or(0) == 0
             && !event.client_kind.is_trusted()
             && matches!(event.status, 401 | 403 | 404)
             && RECON_PROBE_PATH_RE.is_match(&event.path)
         {
-            eff_crs = Some(4);
+            attack_signal = Some(4);
         }
 
         let hm_arc = self.ueba_store.get_host_model(&event.host);
@@ -940,7 +843,7 @@ impl MtawafPipeline {
 
         let (burst_score, burst_reasons) = self.burst_tracker.score_and_update(
             event,
-            eff_crs,
+            attack_signal,
             host_5xx_rate,
             |ev, oid| self.capability_tracker.has_granted_capability(ev, oid),
             |ev| self.capability_tracker.has_any_family_capability(ev),
@@ -950,9 +853,7 @@ impl MtawafPipeline {
             let hm = hm_arc.read();
             self.protocol_engine.score_response(event, &hm, had_env_dev)
         };
-        let had_bad = event.coraza.blocked
-            || event.coraza.listed_block
-            || eff_crs.unwrap_or(event.coraza.total_score) >= 4
+        let had_bad = attack_signal.unwrap_or(0) >= 4
             || burst_score >= base_cfg.alert_score_threshold
             || hard_p >= base_cfg.alert_score_threshold;
         let (coh_hard, coh_soft, coh_reasons) = self.handle_cohort_observation(event, &hm_arc, had_bad);
@@ -966,7 +867,6 @@ impl MtawafPipeline {
         let (enforced, intended, risk_score, reasons, explain, _eff_cfg) = self.finalize_decision(
             event,
             &prev_route,
-            0.0,
             burst_score,
             ueba_score,
             0.0,
@@ -982,7 +882,7 @@ impl MtawafPipeline {
         );
         if intended == DecisionTier::Allow && event.status < 400 {
             self.route_baselines.observe_benign(event);
-            if eff_crs.unwrap_or(0) == 0 && !is_static_asset(&event.method, &event.path, &event.query) {
+            if attack_signal.unwrap_or(0) == 0 && !is_static_asset(&event.method, &event.path, &event.query) {
                 self.backtest_gate.record_benign(event);
             }
             if event.client_kind.is_trusted() && !event.extracted_resource_id.is_empty() {
@@ -1000,7 +900,7 @@ impl MtawafPipeline {
                 *m.reason_counts.entry(r.code.clone()).or_insert(0) += 1;
             }
         }
-        self.update_earned_trust(event, intended, eff_crs);
+        self.update_earned_trust(event, intended, attack_signal);
 
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.latency_ring.record_ms(latency_ms);
@@ -1008,7 +908,6 @@ impl MtawafPipeline {
             tier: enforced,
             intended_tier: intended,
             risk_score,
-            crs_score: 0.0,
             burst_score,
             ueba_score,
             payload_score: 0.0,
@@ -1032,8 +931,6 @@ impl MtawafPipeline {
             trace_id: event.trace_id.clone(),
             raw_path: event.path.clone(),
             raw_query: event.query.clone(),
-            coraza_rules: event.coraza.matched_rules.iter().map(|&(r, _)| r).collect(),
-            coraza_matched_data: event.coraza.matched_data.first().cloned().unwrap_or_default(),
             explain,
         }
     }
@@ -1041,22 +938,16 @@ impl MtawafPipeline {
     pub fn observe_upstream_block(&self, event: &mut RequestEvent, status: i32) {
         self.enrich_event(event);
         event.status = status;
-        if !(event.coraza.blocked || event.coraza.listed_block) {
-            event.coraza = CorazaSignal {
-                blocked: true,
-                ..CorazaSignal::default()
-            };
-        }
         let _ = self.burst_tracker.score_and_update(
             event,
-            Some(CORAZA_HIT_SCORE),
+            Some(ATTACK_HIT_SCORE),
             0.0,
             |ev, oid| self.capability_tracker.has_granted_capability(ev, oid),
             |ev| self.capability_tracker.has_any_family_capability(ev),
         );
         let hm_arc = self.ueba_store.get_host_model(&event.host);
         let _ = self.handle_cohort_observation(event, &hm_arc, true);
-        self.update_earned_trust(event, DecisionTier::Block, Some(CORAZA_HIT_SCORE));
+        self.update_earned_trust(event, DecisionTier::Block, Some(ATTACK_HIT_SCORE));
         self.upstream_blocked_total.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1091,7 +982,6 @@ impl MtawafPipeline {
             0.0,
             0.0,
             0.0,
-            0.0,
             proto_reasons,
             hard_p,
             soft_p,
@@ -1112,7 +1002,6 @@ impl MtawafPipeline {
             tier: enforced,
             intended_tier: intended,
             risk_score,
-            crs_score: 0.0,
             burst_score: 0.0,
             ueba_score: 0.0,
             payload_score: 0.0,
@@ -1136,8 +1025,6 @@ impl MtawafPipeline {
             trace_id: event.trace_id.clone(),
             raw_path: event.path.clone(),
             raw_query: event.query.clone(),
-            coraza_rules: event.coraza.matched_rules.iter().map(|&(r, _)| r).collect(),
-            coraza_matched_data: event.coraza.matched_data.first().cloned().unwrap_or_default(),
             explain,
         }
     }
@@ -1152,41 +1039,32 @@ impl MtawafPipeline {
             String::new()
         };
 
-        let (recent_4xx_rate, recent_crs_hits) = self.burst_tracker.peek_stats(&event.client_ip, event.ts);
         let pre = self.precompute_request_signals(event, None);
-        let crs_dis = self.crs_disambiguator.load();
-        let (crs_score, crs_reasons) = crs_dis.score(
-            event,
-            recent_4xx_rate,
-            recent_crs_hits,
-            pre.payload_score,
-            pre.payload_inspected,
-        );
         let hm_arc = self.ueba_store.get_host_model(&event.host);
-        let (mut hard_p_req, soft_p_req, mut proto_req_reasons, had_env_dev_proc) = {
+        let (mut hard_p_req, soft_p_req, mut proto_req_reasons, _had_env_dev) = {
             let hm = hm_arc.read();
             self.protocol_engine
-                .score_request(event, &hm, pre.payload_score, crs_score, pre.decompressed_ok)
+                .score_request(event, &hm, pre.payload_score, pre.decompressed_ok)
         };
         let mut waf_body_sc = 0.0;
-        if !pre.embedded_reasons.is_empty() {
-            let (wb, st) = Self::split_embedded_reasons(&pre.embedded_reasons);
+        if !pre.body_limit_reasons.is_empty() {
+            let (wb, st) = Self::split_body_limit_reasons(&pre.body_limit_reasons);
             waf_body_sc = wb;
             hard_p_req = hard_p_req.max(st);
-            proto_req_reasons.extend(pre.embedded_reasons);
+            proto_req_reasons.extend(pre.body_limit_reasons);
         }
-        let mut eff_crs = self.compute_effective_crs(event, crs_score, pre.payload_score, hard_p_req, soft_p_req, had_env_dev_proc);
-        if eff_crs == 0
+        let mut attack_signal = self.compute_attack_signal(event, pre.payload_score, hard_p_req, soft_p_req);
+        if attack_signal == 0
             && !event.client_kind.is_trusted()
             && matches!(event.status, 401 | 403 | 404)
             && RECON_PROBE_PATH_RE.is_match(&event.path)
         {
-            eff_crs = 4;
+            attack_signal = 4;
         }
         let host_5xx_rate = hm_arc.read().baseline_5xx_rate();
         let (burst_score, burst_reasons) = self.burst_tracker.score_and_update(
             event,
-            Some(eff_crs),
+            Some(attack_signal),
             host_5xx_rate,
             |ev, oid| self.capability_tracker.has_granted_capability(ev, oid),
             |ev| self.capability_tracker.has_any_family_capability(ev),
@@ -1201,10 +1079,7 @@ impl MtawafPipeline {
         let (q_score, q_reasons) = self.active_defense.check_quarantine(event);
         let (c_score, c_reasons) = self.active_defense.check_canary_request(event);
         let (cm_hard, cm_soft, cm_reasons) = self.active_defense.check_cohort_mitigation(event);
-        let had_bad = event.coraza.blocked
-            || event.coraza.listed_block
-            || crs_score >= base_cfg.alert_score_threshold
-            || pre.payload_score >= base_cfg.alert_score_threshold
+        let had_bad = pre.payload_score >= base_cfg.alert_score_threshold
             || burst_score >= base_cfg.alert_score_threshold
             || hard_p >= base_cfg.alert_score_threshold;
         let (obs_hard, obs_soft, coh_reasons) = self.handle_cohort_observation(event, &hm_arc, had_bad);
@@ -1214,7 +1089,6 @@ impl MtawafPipeline {
         let (cap_score, cap_reasons) = self.capability_tracker.score_request(event);
 
         let mut reasons = Vec::new();
-        reasons.extend(crs_reasons);
         reasons.extend(burst_reasons);
         reasons.extend(pre.payload_reasons);
         reasons.extend(ueba_reasons);
@@ -1229,7 +1103,6 @@ impl MtawafPipeline {
         let (mut enforced, mut intended, risk_score, reasons, mut explain, eff_cfg) = self.finalize_decision(
             event,
             &prev_route,
-            crs_score,
             burst_score,
             ueba_score,
             pre.payload_score,
@@ -1244,8 +1117,8 @@ impl MtawafPipeline {
             waf_body_sc,
         );
         if intended == DecisionTier::StepUp
-            && crs_score
-                .max(pre.payload_score)
+            && pre
+                .payload_score
                 .max(hard_p)
                 .max(waf_body_sc)
                 .max(cap_score)
@@ -1272,10 +1145,6 @@ impl MtawafPipeline {
             client_kind: event.client_kind,
             actor_id: event.actor_id.clone(),
             prev_route,
-            coraza_total_score: event.coraza.total_score,
-            coraza_blocked: event.coraza.blocked,
-            coraza_listed_block: event.coraza.listed_block,
-            crs_score,
             burst_score,
             ueba_score,
             payload_score: pre.payload_score,
@@ -1291,9 +1160,7 @@ impl MtawafPipeline {
                 .iter()
                 .map(|r| (r.engine.clone(), r.code.clone(), r.score))
                 .collect(),
-            is_benign: event.status < 400
-                && !(event.coraza.blocked || event.coraza.listed_block)
-                && intended == DecisionTier::Allow,
+            is_benign: event.status < 400 && intended == DecisionTier::Allow,
             enforced_tier: enforced,
             intended_tier: intended,
         };
@@ -1304,7 +1171,7 @@ impl MtawafPipeline {
 
         if intended == DecisionTier::Allow && event.status < 400 {
             self.route_baselines.observe_benign(event);
-            if eff_crs == 0 && !is_static_asset(&event.method, &event.path, &event.query) {
+            if attack_signal == 0 && !is_static_asset(&event.method, &event.path, &event.query) {
                 self.backtest_gate.record_benign(event);
             }
             if event.client_kind.is_trusted() && !event.extracted_resource_id.is_empty() {
@@ -1317,7 +1184,7 @@ impl MtawafPipeline {
                 }
             }
         }
-        self.update_earned_trust(event, intended, Some(eff_crs));
+        self.update_earned_trust(event, intended, Some(attack_signal));
 
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.total_events.fetch_add(1, Ordering::Relaxed);
@@ -1335,7 +1202,6 @@ impl MtawafPipeline {
             tier: enforced,
             intended_tier: intended,
             risk_score,
-            crs_score,
             burst_score,
             ueba_score,
             payload_score: pre.payload_score,
@@ -1359,8 +1225,6 @@ impl MtawafPipeline {
             trace_id: event.trace_id.clone(),
             raw_path: event.path.clone(),
             raw_query: event.query.clone(),
-            coraza_rules: event.coraza.matched_rules.iter().map(|&(r, _)| r).collect(),
-            coraza_matched_data: event.coraza.matched_data.first().cloned().unwrap_or_default(),
             explain,
         }
     }
@@ -1438,28 +1302,8 @@ impl MtawafPipeline {
         let new_pe = PayloadMlEngine::from_config(&new_payload_cfg, Some(&cur_pe))?;
         self.payload_engine.store(Arc::new(new_pe));
 
-        let crs_cfg: CrsSectionConfig = parse_yaml_section(new_cfg.crs_abuse.as_ref());
-        let new_crs_dir = crs_cfg.resolved_model_dir();
-        let cur_crs_dir = self.crs_model_dir.lock().clone();
-        if new_crs_dir != cur_crs_dir {
-            let new_dis = if new_crs_dir.is_empty() {
-                CrsDisambiguator::new(Arc::clone(&self.route_baselines), None, String::new())
-            } else {
-                CrsDisambiguator::load_bundle(&new_crs_dir, Arc::clone(&self.route_baselines))?
-            };
-            self.crs_disambiguator.store(Arc::new(new_dis));
-            *self.crs_model_dir.lock() = new_crs_dir;
-        }
-
-        let emb_cfg = EmbeddedCorazaConfig::from_yaml(new_cfg.embedded_coraza.as_ref());
-        let cur_emb = self.embedded_coraza.load();
-        if emb_cfg.enabled {
-            let reuse = cur_emb.as_ref().as_deref();
-            let next_emb = EmbeddedCorazaEngine::from_config(&emb_cfg, reuse)?;
-            self.embedded_coraza.store(Arc::new(Some(Arc::new(next_emb))));
-        } else {
-            self.embedded_coraza.store(Arc::new(None));
-        }
+        self.body_limits
+            .store(Arc::new(BodyLimits::from_yaml(new_cfg.body_limits.as_ref())));
 
         let nets: Vec<IpNet> = new_cfg
             .internal_cidrs
@@ -1723,40 +1567,6 @@ pub fn event_from_json_value(v: &Value) -> RequestEvent {
             if let Some(s) = hv.as_str() {
                 ev.headers.push((k.to_ascii_lowercase(), s.to_string()));
             }
-        }
-    }
-    if let Some(cz) = obj.get("coraza").and_then(Value::as_object) {
-        ev.coraza.total_score = cz.get("total_score").and_then(Value::as_i64).unwrap_or(0) as i32;
-        ev.coraza.pl1_score = cz.get("pl1_score").and_then(Value::as_i64).unwrap_or(0) as i32;
-        ev.coraza.blocked = cz.get("blocked").and_then(Value::as_bool).unwrap_or(false);
-        ev.coraza.listed_block = cz.get("listed_block").and_then(Value::as_bool).unwrap_or(false);
-        ev.coraza.evaluated = cz.get("evaluated").and_then(Value::as_bool).unwrap_or(false);
-        if let Some(arr) = cz.get("matched_rules").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(pair) = item.as_array() {
-                    if pair.len() >= 2 {
-                        ev.coraza.matched_rules.push((
-                            pair[0].as_i64().unwrap_or(0),
-                            pair[1].as_str().unwrap_or("").to_string(),
-                        ));
-                    }
-                }
-            }
-        }
-        if let Some(arr) = cz.get("tags").and_then(Value::as_array) {
-            ev.coraza.tags = arr.iter().filter_map(Value::as_str).map(String::from).collect();
-        }
-        if let Some(arr) = cz.get("paranoia_levels").and_then(Value::as_array) {
-            ev.coraza.paranoia_levels = arr.iter().filter_map(Value::as_i64).map(|n| n as i32).collect();
-        }
-        if let Some(arr) = cz.get("matched_vars").and_then(Value::as_array) {
-            ev.coraza.matched_vars = arr.iter().filter_map(Value::as_str).map(String::from).collect();
-        }
-        if let Some(arr) = cz.get("matched_data").and_then(Value::as_array) {
-            ev.coraza.matched_data = arr.iter().filter_map(Value::as_str).map(String::from).collect();
-        }
-        if let Some(arr) = cz.get("body_errors").and_then(Value::as_array) {
-            ev.coraza.body_errors = arr.iter().filter_map(Value::as_str).map(String::from).collect();
         }
     }
     if let Some(g) = obj.get("geo").and_then(Value::as_object) {

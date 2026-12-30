@@ -21,7 +21,7 @@ Inspired by the macro control-plane ideas in Cloudflare's Autonomous WAF, built 
 2. **Non-IP Composite Cohort Quarantine & Step-Up** *(implemented on `feat/v0.5`)*
    - Extend `ActiveDefenseEngine` so temporary quarantine and PoW step-up can target composite fingerprint cohorts (e.g., `host + tls_ja4 + asn` or `host + tls_ja4 + path_prefix`) with short TTLs (10–30 min), avoiding brittle IP bans and collateral damage on shared NAT/campus IPs.
 3. **Reusable Automated Historical Backtest Gate** *(implemented on `feat/v0.5`)*
-   - Standalone `mtawaf.backtest` engine (`TrafficPredicate`, stratified `BacktestRingBuffer`, `HistoricalBacktestGate`) usable both inline for dynamic cohort rules and offline for evaluating arbitrary candidate WAF/CRS rules.
+   - Standalone `mtawaf.backtest` engine (`TrafficPredicate`, stratified `BacktestRingBuffer`, `HistoricalBacktestGate`) usable both inline for dynamic cohort rules and offline for evaluating arbitrary candidate WAF rules.
    - If the predicate matches any legitimate/regular historical request, automatically narrows it (add `tls_ja4`, `method`, or `path_prefix`) or downgrades it from `BLOCK` to `STEP_UP` (PoW) / `reject`.
 4. **Optional Prompt-Injection-Safe Async Control-Plane Summarizer** *(implemented on `feat/v0.5`)*
    - Background webhook/Grafana/Slack summarizer fed **exclusively with anonymized structural counts and route templates** (never raw attacker request bodies or headers), generating plain-English incident briefs and backtested mitigation rules while keeping the inline data plane deterministic and sub-millisecond.
@@ -43,7 +43,7 @@ Inspired by the macro control-plane ideas in Cloudflare's Autonomous WAF, built 
 1. **Zero-Restart Config Hot-Reload (`..data` watcher + `SIGHUP` + atomic snapshot swap)**
    - Watches Kubernetes ConfigMap `..data` symlinks (base config dir and `overrides.d/`), bundle SHA-256, and `SIGHUP` inside `mtawaf ext-proc`.
    - Strictly validates candidate bundles (`PolicyConfig`, `PolicyProfile`, `ExceptionRule`, `ExtProcConfig`, `ActiveDefenseEngine`, threshold ordering, CIDRs, and unknown top-level keys) before applying; rejects malformed configs with an error log and `mtawaf_config_reload_errors_total` while keeping the last-known-good config active.
-   - Atomically swaps policy, `internal_cidrs`, `embedded_coraza`, `active_defense`, `cohort`, `backtest`, and optional ML model bundles (loading changed ONNX/GBDT bundles off-lock while preserving warm ONNX LRU caches on threshold-only reloads and keeping live burst/capability/`HostModel`/`RouteBaselineStore` state intact).
+   - Atomically swaps policy, `internal_cidrs`, `active_defense`, `cohort`, `backtest`, and optional ML model bundles (loading changed ONNX/GBDT bundles off-lock while preserving warm ONNX LRU caches on threshold-only reloads and keeping live burst/capability/`HostModel`/`RouteBaselineStore` state intact).
 2. **Ergonomic Live Tuning, Per-Host/Per-Route Profiles & Scoped Exceptions**
    - First-class `PolicyProfile` overrides (`mode`: `shadow` | `step_up` | `enforce`, `preset`, `capabilities`, `enforce_tiers`, and thresholds) matched by host/route/method specificity with a bounded LRU cache.
    - Modular `overrides.d/*.yaml` loading with deterministic merge semantics and `mtawaf tune` CLI (`validate`, `list-exceptions`, `add-exception`, `expire-exception`, `prune-expired`, `dry-run`) including auditable `rationale` and expiry fields.
@@ -59,7 +59,7 @@ Inspired by the macro control-plane ideas in Cloudflare's Autonomous WAF, built 
 - **Ultra-lightweight dual-artifact crate (`6.3 MB` stripped binary + `5.8 MB` `cdylib`, `145 MB` Python-free `slim-rust` container vs `292 MB` Python image):**
   - Custom zero-`protoc` wire-compatible Envoy `ext_proc` v3 + `grpc.health.v1.Health` protobuf codec directly over `h2` HTTP/2 (`16 MiB` windows, `TCP_NODELAY`) and `hyper` HTTP/1.1 (`/healthz`, `/readyz`, `/metrics`, `/v1/score`, `/v1/ext_authz`).
   - Zero-copy `mmap` MaxMind/DB-IP `.mmdb` v2 reader (24/28/32-bit records, precomputed IPv4-in-IPv6 start node).
-  - Direct `dlopen` bindings to `libsqlite3` (async background WAL writer sharing the exact 5-table schema with Python), `libonnxruntime.so` (verified `OrtApi` v17 vtable for two-stage `payload_v12`), and `libcoraza_crs.so`.
+  - Direct `dlopen` bindings to `libsqlite3` (async background WAL writer sharing the exact 5-table schema with Python), `libonnxruntime.so` (verified `OrtApi` v17 vtable for two-stage `payload_v12`).
   - 32/64-shard `parking_lot::Mutex` + `ahash` + `lru` state maps, `ArcSwap` lock-free config/model hot-reload, embedded `capability_gbdt_v1.json`, and 2048-slot lock-free latency ring.
 - **Universal canonicalization & WCP-class verifier parity (`v0.6.4` → `v0.7.0`):**
   - Multi-byte overlong UTF-8 (2–6 byte), dangling `%c0`/`%c1`, IIS `%uXXXX`, Unicode slash/dot homoglyphs, C0 control stripping, `0x2f`/`0x5c` hex-literal separators, and `$var/` shell-interleaved path folding in `normalizer.rs`.
@@ -93,15 +93,24 @@ Inspired by the macro control-plane ideas in Cloudflare's Autonomous WAF, built 
 
 ---
 
-## Milestone 7 (`v0.8.0`) — Zero-Coraza Pure-Rust Runtime & `payload_v13` Offline-Teacher Distillation *(completed)*
+## Milestone 7 (`v0.8.0`) — Pure-Rust Runtime & `payload_v13` Offline-Teacher Distillation *(completed)*
 
-- **Coraza eliminated from runtime images (`Dockerfile`):** Dropped `coraza-builder` / `libcoraza_crs.so` from both `slim-rust` (`134 MB`) and `runtime`. Legacy configs with `embedded_coraza.enabled: true` (and no explicit `lib_path`) log a one-line notice and boot cleanly as a no-op.
-- **Engine 0 `STATIC_*` capability parity (`policy.py`, `policy.rs`):** `STATIC_PROBE_BLOCK`, `STATIC_DISALLOWED_METHOD`, and `STATIC_UNSUPPORTED_ENCODING` obey `capabilities.static_rules` even when Coraza is disabled (so `preset: permissive` actively blocks `/.env`, `/.git/config`, and scanner UAs).
+- **No external rule engine in runtime images (`Dockerfile`):** `slim-rust` (`134 MB`) and `runtime` carry mtawaf alone.
+- **Engine 0 `STATIC_*` capability parity (`policy.py`, `policy.rs`):** `STATIC_PROBE_BLOCK`, `STATIC_DISALLOWED_METHOD`, and `STATIC_UNSUPPORTED_ENCODING` obey `capabilities.static_rules` (so `preset: permissive` actively blocks `/.env`, `/.git/config`, and scanner UAs).
 - **5-pillar Rust hot-path optimizations:** Borrow-first `Cow` normalizer & lazy `DecisionExplain`, stack `Copy` enums (`CapabilityTable`, `TierMask`, `ParsedZone`), single-pass `AhoCorasick`/`RegexSet` automata, lock-free `ArcSwap` + bounded writer thread in `grpc.rs`, batched FFI (`mtawaf_rs_process_batch`, fixed `\n` line split for `\u2028`), and pure-Rust `replay-jsonl` / `replay-nginx`.
-- **`payload_v13` Offline Coraza-Teacher Distillation:** Trained on A100 using `libcoraza_crs.so` strictly offline during corpus mining (`ensemble_val_auc = 0.99907`, `test_roc_auc = 0.999398`, `verifier_wide_val_auc = 0.997015`).
+- **`payload_v13` Offline-Teacher Distillation:** Trained on A100 with a rule-based teacher used strictly offline during corpus mining (`ensemble_val_auc = 0.99907`, `test_roc_auc = 0.999398`, `verifier_wide_val_auc = 0.997015`).
 - **Certified `v0.8.0 + payload_v13` results:**
   - `waf-bench` Standard 422: **94.83% TPR (`220/232`) / 0.00% FPR (`0/190`, Tier A, `Util@10 = +0.948`)**, Clean p50 **5.66 ms** (`+2.72 ms` vs bare Envoy; `4.60 ms` on smoke), Peak Mem **149.7 MB** (`134.6 MB` on smoke), `c1_agentic_scan` **62.5% (`50/80`)**, `c3–c6` **100.0%**, `0.0%` Track 3 benign FP.
   - Official WCP-600 (live container): **93.67% TPR (`281/300`) / 1.00% FPR (`3/300`, Tier C, `Util@10 = +0.837`)**.
   - Full 73,924-payload Official WCP stateless sweep: **69,245 / 73,924 (`93.67%` TPR)** in `89.6s`.
   - Rust microbench (`payload_v13`): **76,426 RPS**, **10.54 µs p50**, **22.71 µs p95**, **37.91 µs p99**, **61.7 MB RSS**.
-- **Breaking change — generic static rules & exclusions:** Removed the legacy deployment-specific exclusions option and all built-in site exclusions (configure custom rules via `extra_pre_crs` / `extra_post_crs`). Static CMS probe rules (`10003`/`10009`) are now controlled by `embedded_coraza.block_cms_probes` (default `false`), with generic `"static: ..."` messages and `"static-block"` tag.
+- **Breaking change — generic static rules:** Removed the legacy deployment-specific exclusions option and all built-in site exclusions. Static CMS probe rules (WordPress, phpMyAdmin) are off by default, with generic `"static: ..."` messages and `"static-block"` tag.
+
+---
+
+## Milestone 8 (`v0.9.0`) — Standalone WAF *(completed)*
+
+- **One engine, no companion:** mtawaf reads no other WAF's headers, logs or scores. Removed the embedded rule-engine section, header trust/strip, the two rule-engine capabilities, the Engine 1 GBDT and its training command, and their reason codes and OCSF fields.
+- **Native body limits (`body_limits.rs`, `engines/body_limits.py`):** `default_kib` (128), `multipart_kib` (8192, on exception paths), `max_fields_kib` (512), per-path `exceptions_kib`; `mode: log` scores `0.45`, `mode: reject` scores `0.95` and answers `413`; enforced through `capabilities.static_rules`; ext_proc sizes its body buffer from it.
+- **Renames:** the Engine 1 section is `burst_abuse`, its repeated-probing reason code `REPEATED_PROBING`.
+- **Same decisions as `v0.8.0`:** a 24 h replay of real traffic gives the same tier, risk and reason codes per request (after the renames).

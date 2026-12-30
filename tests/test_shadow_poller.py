@@ -9,6 +9,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from mtawaf.adapters.victorialogs import VictoriaLogsClient
@@ -47,7 +48,7 @@ def test_ueba_store_lru_eviction_and_kv(tmp_path):
     store2.close()
 
 
-def test_shadow_poller_dedup_coraza_correlation_and_ocsf(tmp_path):
+def test_shadow_poller_dedup_and_ocsf(tmp_path):
     t0 = 1_730_000_000.0
     queries_seen: list[tuple[int, str]] = []
 
@@ -86,19 +87,6 @@ def test_shadow_poller_dedup_coraza_correlation_and_ocsf(tmp_path):
                     "http.response.status_code": 403,
                     "request_id": "req-atk-1",
                 }
-            else:
-                yield {
-                    "_time": t0 + 2.0,
-                    "k8s.pod.name": "public-1",
-                    "_msg": (
-                        '[wasm] wasm log coraza: [client "203.0.113.55"] Coraza: Warning. SQLi '
-                        '[id "942100"] [msg "SQL Injection"] [tag "paranoia-level/1"] '
-                        '[uri "/search?q=1"] [unique_id "req-atk-1"]\n'
-                        '[wasm] wasm log coraza: [client "203.0.113.55"] Coraza: Access denied '
-                        '(phase 2). [id "10110"] [msg "Inbound Anomaly Score Exceeded (Total Score: 5)"] '
-                        '[data "app.example.org"] [uri "/search?q=1"] [unique_id "req-atk-1"]'
-                    ),
-                }
 
     out_buf = io.StringIO()
     findings_file = tmp_path / "findings.jsonl"
@@ -119,7 +107,6 @@ def test_shadow_poller_dedup_coraza_correlation_and_ocsf(tmp_path):
             checkpoint_file=str(ckpt_file),
             metrics_port=0,
             access_tenants=(1,),
-            coraza_tenant=0,
             verbose=False,
         ),
         out_stream=out_buf,
@@ -144,19 +131,6 @@ def test_shadow_poller_dedup_coraza_correlation_and_ocsf(tmp_path):
                     "http.response.status_code": 403,
                     "request_id": "req-atk-1",
                 }
-            else:
-                yield {
-                    "_time": t0 + 2.0,
-                    "k8s.pod.name": "public-1",
-                    "_msg": (
-                        '[wasm] wasm log coraza: [client "203.0.113.55"] Coraza: Warning. SQLi '
-                        '[id "942100"] [msg "SQL Injection"] [tag "paranoia-level/1"] '
-                        '[uri "/search?q=1"] [unique_id "req-atk-1"]\n'
-                        '[wasm] wasm log coraza: [client "203.0.113.55"] Coraza: Access denied '
-                        '(phase 2). [id "10110"] [msg "Inbound Anomaly Score Exceeded (Total Score: 5)"] '
-                        '[data "app.example.org"] [uri "/search?q=1"] [unique_id "req-atk-1"]'
-                    ),
-                }
 
     poller.client = FakeClientPoll1()  # type: ignore[assignment]
     res1 = poller.poll_once(now_ts=t0 + 20.0)
@@ -172,29 +146,15 @@ def test_shadow_poller_dedup_coraza_correlation_and_ocsf(tmp_path):
                     "client.address": "203.0.113.77",
                     "server.address": "app.example.org",
                     "http.request.method": "GET",
-                    "url.full": "/search?q=%27%20OR%201%3D1--",
+                    "url.full": "/.env",
                     "http.response.status_code": 403,
                     "request_id": "req-atk-2",
-                }
-            else:
-                yield {
-                    "_time": t0 + 16.5,
-                    "k8s.pod.name": "public-1",
-                    "_msg": (
-                        '[wasm] wasm log coraza: [client "203.0.113.77"] Coraza: Warning. SQLi '
-                        '[id "942100"] [msg "SQL Injection"] [tag "paranoia-level/1"] '
-                        '[uri "/search?q=1"] [unique_id "req-atk-2"]\n'
-                        '[wasm] wasm log coraza: [client "203.0.113.77"] Coraza: Access denied '
-                        '(phase 2). [id "10110"] [msg "Inbound Anomaly Score Exceeded (Total Score: 5)"] '
-                        '[data "app.example.org"] [uri "/search?q=1"] [unique_id "req-atk-2"]'
-                    ),
                 }
 
     poller.client = FakeClient2()  # type: ignore[assignment]
     res2 = poller.poll_once(now_ts=t0 + 25.0)
     assert res2["events_scored"] == 1
     assert res2["findings_emitted"] == 1
-    assert res2["coraza_attached"] == 1
 
     # Overlapping poll must NOT double-score or double-emit req-atk-2
     res3 = poller.poll_once(now_ts=t0 + 30.0)
@@ -279,42 +239,23 @@ def test_cli_shadow_mock_victorialogs_http_e2e(tmp_path):
                 if tenant == "1" and "status_code:>=200" in q:
                     rows.append({"client.address": "198.51.100.10", "server.address": "app.example.org", "n": 20})
             elif "_time:[" in q:
-                if not state["warmup_done"]:
-                    if "Coraza:" in q:
-                        state["warmup_done"] = True
-                elif tenant == "1":
+                # The warmup window spans minutes; every later poll window spans seconds.
+                lo, hi = (
+                    datetime.fromisoformat(x.strip().replace("Z", "+00:00")).timestamp()
+                    for x in q.split("_time:[", 1)[1].split("]", 1)[0].split(",")
+                )
+                if hi - lo > 120.0:
+                    state["warmup_done"] = True
+                elif state["warmup_done"] and tenant == "1":
                     rows.append(
                         {
                             "_time": now - 4.0,
                             "client.address": "203.0.113.88",
                             "server.address": "app.example.org",
                             "http.request.method": "GET",
-                            "url.full": "/search?q=%27%20UNION%20SELECT%201--",
+                            "url.full": "/.git/config",
                             "http.response.status_code": 403,
                             "request_id": "e2e-atk-1",
-                        }
-                    )
-                elif tenant == "0" and "Coraza:" in q:
-                    rows.append(
-                        {
-                            "_time": now - 4.0,
-                            "k8s.pod.name": "public-1",
-                            "_msg": (
-                                '[wasm] wasm log coraza: [client "203.0.113.88"] Coraza: Warning. SQLi '
-                                '[id "942100"] [msg "SQL Injection"] [tag "paranoia-level/1"] '
-                                '[uri "/search?q=1"] [unique_id "e2e-atk-1"]'
-                            ),
-                        }
-                    )
-                    rows.append(
-                        {
-                            "_time": now - 4.0,
-                            "k8s.pod.name": "public-1",
-                            "_msg": (
-                                '[wasm] wasm log coraza: [client "203.0.113.88"] Coraza: Access denied '
-                                '[id "10110"] [msg "Inbound Anomaly Score Exceeded (Total Score: 5)"] '
-                                '[data "app.example.org"] [uri "/search?q=1"] [unique_id "e2e-atk-1"]'
-                            ),
                         }
                     )
 

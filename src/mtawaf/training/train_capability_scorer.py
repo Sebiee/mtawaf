@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 from mtawaf.engines.capability import BOLA_FEATURE_NAMES, CapabilityTracker
-from mtawaf.engines.crs_abuse import PureNumpyBooster
+from mtawaf.engines.gbdt import PureNumpyBooster
 from mtawaf.normalizer import extract_bearer_principal
 from mtawaf.schema import RequestEvent
 from mtawaf.training.train_gbdt import _recall_at_fpr_numpy, _roc_auc_numpy

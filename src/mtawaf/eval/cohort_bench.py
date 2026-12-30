@@ -7,7 +7,7 @@ from typing import Any
 from mtawaf.backtest import HistoricalBacktestGate, TrafficPredicate, TrafficSummary
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, DecisionTier, GeoInfo, RequestEvent
+from mtawaf.schema import DecisionTier, GeoInfo, RequestEvent
 
 _FLAG_TIERS = {DecisionTier.STEP_UP, DecisionTier.THROTTLE, DecisionTier.BLOCK}
 
@@ -94,7 +94,6 @@ def run_cohort_benchmark() -> dict[str, Any]:
             status=403,
             tls_ja4=f"t13d_rot_{i}",
             geo=GeoInfo(country="NL", asn=49981, is_vpn_or_dc=True),
-            coraza=CorazaSignal(total_score=5, matched_rules=[(930130, "LFI")], paranoia_levels=[1]),
         )
         d = p.process_event(ev)
         if any(r.code in {"DISTRIBUTED_CAMPAIGN_COHORT", "ACTIVE_COHORT_MITIGATION"} for r in d.reasons):
@@ -108,7 +107,7 @@ def run_cohort_benchmark() -> dict[str, Any]:
         tls_ja4="t13d_rot_new",
         geo=GeoInfo(country="NL", asn=49981, is_vpn_or_dc=True),
     ))
-    attack_results.append({"name": "2. Cloud-ASN rotating-JA4 CRS scanner", "detected": caught and d_next.intended_tier in _FLAG_TIERS})
+    attack_results.append({"name": "2. Cloud-ASN rotating-JA4 payload scanner", "detected": caught and d_next.intended_tier in _FLAG_TIERS})
 
     # --- Attack 3: Browser-mimicking Chrome proxy botnet (must auto-narrow to protect real Chrome users!) ---
     p = MtawafPipeline(PolicyConfig(shadow_mode=False))

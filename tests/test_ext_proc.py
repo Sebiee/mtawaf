@@ -11,7 +11,6 @@ import grpc
 
 from mtawaf._version import __version__ as mtawaf_version
 from mtawaf.ext_proc import (
-    CORAZA_INTERNAL_HEADERS,
     ExtProcConfig,
     MtawafExtProcService,
     create_ext_proc_grpc_server,
@@ -165,63 +164,6 @@ def test_ext_proc_active_step_up_header_and_anti_spoofing():
         t = get_ext_proc_types()
         hc = health_stub(t["HealthCheckRequest"](service=""))
         assert hc.status == 1
-    finally:
-        chan.close()
-        srv.stop(0).wait()
-        svc.close()
-
-
-def test_ext_proc_inline_coraza_bridge_and_header_stripping():
-    pipeline = MtawafPipeline(PolicyConfig(shadow_mode=False))
-    svc, srv, chan, process_stub, _, _ = _start_grpc(pipeline)
-    try:
-        resps = list(
-            process_stub(
-                iter([
-                    _make_req_headers(
-                        {
-                            ":method": "GET",
-                            ":authority": "app.example.org",
-                            ":path": "/search?q=1",
-                            "x-coraza-score": "15",
-                            "x-coraza-rules": "942100,942190,10110",
-                            "x-coraza-pl": "1,2",
-                            "x-coraza-tags": "attack-sqli,paranoia-level/1",
-                        },
-                        src_addr="203.0.113.99",
-                        use_raw_value=True,
-                    )
-                ])
-            )
-        )
-        assert len(resps) == 1
-        assert resps[0].WhichOneof("response") == "immediate_response"
-        assert resps[0].immediate_response.status.code == 403
-        assert svc.coraza_inline_total == 1
-        assert svc.blocked_total == 1
-
-        # Also verify non-blocking Coraza headers are stripped before upstream
-        resps_low = list(
-            process_stub(
-                iter([
-                    _make_req_headers(
-                        {
-                            ":method": "GET",
-                            ":authority": "app.example.org",
-                            ":path": "/search?q=hello",
-                            "x-coraza-score": "2",
-                            "x-coraza-rules": "942100",
-                            "x-coraza-pl": "2",
-                        },
-                        src_addr="198.51.100.20",
-                    )
-                ])
-            )
-        )
-        assert resps_low[0].WhichOneof("response") == "request_headers"
-        _, rem_h = _mutation_to_dict(resps_low[0].request_headers.response.header_mutation)
-        for h in CORAZA_INTERNAL_HEADERS:
-            assert h in rem_h
     finally:
         chan.close()
         srv.stop(0).wait()
@@ -394,19 +336,6 @@ def test_extract_headers_map_raw_value_and_string():
     h2.key = "Host"
     h2.value = "example.org"
     assert extract_headers_map(hm) == {":method": "POST", "host": "example.org"}
-
-
-def test_parse_coraza_from_ext_proc_ignores_setup_rules():
-    from mtawaf.ext_proc import parse_coraza_from_ext_proc
-
-    sig = parse_coraza_from_ext_proc({
-        "x-coraza-score": "5",
-        "x-coraza-rules": "10100,900110,900200,942100,949110,980170",
-        "x-coraza-pl": "1",
-    })
-    assert [r for r, _ in sig.matched_rules] == [942100]
-    assert sig.total_score == 5
-    assert not sig.blocked
 
 
 def test_ext_proc_cancelled_stream_does_not_increment_errors():
@@ -638,14 +567,13 @@ def test_decision_to_ocsf_finding_includes_geo_asn_and_unmapped_details():
         tier=DecisionTier.ALLOW,
         intended_tier=DecisionTier.THROTTLE,
         risk_score=0.74,
-        crs_score=0.0,
         burst_score=0.74,
         ueba_score=0.0,
         payload_score=0.0,
         entity_key="client:203.0.113.24:noja4",
         host="fn.service.example.org",
         route_template="/adminer.php",
-        reasons=[Reason(engine="crs_abuse", code="PATH_FUZZING_404_FLOOD", score=0.74, detail="18 404s in 60s")],
+        reasons=[Reason(engine="burst_abuse", code="PATH_FUZZING_404_FLOOD", score=0.74, detail="18 404s in 60s")],
         shadow_mode=True,
         latency_ms=0.25,
         event_ts=1700001000.0,
@@ -712,7 +640,6 @@ def test_ocsf_finding_otel_level_first_trace_id_and_matched_sample():
         tier=DecisionTier.ALLOW,
         intended_tier=DecisionTier.ALERT,
         risk_score=0.5545,
-        crs_score=0.0,
         burst_score=0.0,
         ueba_score=0.0,
         payload_score=0.5545,
@@ -736,8 +663,6 @@ def test_ocsf_finding_otel_level_first_trace_id_and_matched_sample():
         trace_id=tid,
         raw_path="/api/jobs",
         raw_query="token=Bearer+secret_token_abcdef1234567890&id=1",
-        coraza_rules=[942100],
-        coraza_matched_data="1 UNION SELECT",
         geo=GeoInfo(country="FR", city="Paris", asn=16509, org="AMAZON-02", is_vpn_or_dc=True),
         method="GET",
         user_agent="Mozilla/5.0",
@@ -752,8 +677,6 @@ def test_ocsf_finding_otel_level_first_trace_id_and_matched_sample():
     assert ocsf["http_request"]["url"]["path"] == "/api/jobs"
     assert ocsf["evidences"][0]["sample"] == "1 UNION SELECT"
     assert ocsf["unmapped"]["matched_sample"] == "1 UNION SELECT"
-    assert ocsf["unmapped"]["coraza_rules"] == "942100"
-    assert ocsf["unmapped"]["coraza_data"] == "1 UNION SELECT"
 
     # Verify exact OTel _log-collector-config.tpl regexes match "warn" (not "Medium") and trace_id
     line = json.dumps(ocsf, separators=(",", ":"))
@@ -766,7 +689,6 @@ def test_ocsf_finding_otel_level_first_trace_id_and_matched_sample():
         tier=DecisionTier.ALLOW,
         intended_tier=DecisionTier.ALLOW,
         risk_score=0.0,
-        crs_score=0.0,
         burst_score=0.0,
         ueba_score=0.0,
         payload_score=0.0,

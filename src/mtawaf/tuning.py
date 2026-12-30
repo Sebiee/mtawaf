@@ -238,7 +238,6 @@ def dry_run_configs(
     candidate_config: str | Path,
     access_log: str | Path,
     *,
-    coraza_log: str | Path | None = None,
     overrides_dir: str | Path | None = None,
     candidate_overrides_dir: str | Path | None = None,
 ) -> PolicyDryRunReport:
@@ -247,7 +246,7 @@ def dry_run_configs(
     cand_cfg = PolicyConfig.from_yaml(candidate_config, overrides_dir=candidate_overrides_dir, strict=False)
     # Keep dry-run stateless in memory so it never mutates production SQLite state
     cur_cfg.state_db_path = ":memory:"
-    events = load_jsonl_events(access_log, coraza_path=coraza_log)
+    events = load_jsonl_events(access_log)
     pipe = MtawafPipeline(cur_cfg)
     for ev in events:
         pipe.process_event(ev)

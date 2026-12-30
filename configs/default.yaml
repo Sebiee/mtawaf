@@ -26,10 +26,9 @@ geo:
     - 9009    # M247 (common VPN exit)
     - 212238  # Datacamp (common VPN exit)
 
-# Engine 1: Coraza PL2-4 Disambiguator & Burst Abuse
-crs_abuse:
-  crs_block_threshold: 0.72
-  crs_alert_threshold: 0.45
+# Engine 1: Burst Abuse (fuzzing, IDOR enumeration, credential stuffing,
+# repeated probing, crash loops)
+burst_abuse:
   burst_window_short_sec: 60.0
   burst_window_long_sec: 600.0
   fuzz_404_threshold: 18
@@ -37,8 +36,8 @@ crs_abuse:
   idor_distinct_ids_threshold: 15
   stuffing_401_threshold: 10
   stuffing_distributed_actors: 5
-  low_crs_accum_count: 4
-  low_crs_accum_sum: 8
+  low_attack_accum_count: 4
+  low_attack_accum_sum: 8
   login_route_patterns:
     - "/login"
     - "/signin"

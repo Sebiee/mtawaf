@@ -61,7 +61,7 @@ def test_extract_report_chain_raw_http_curl_python_and_noise():
 
 def test_run_h1_benchmark_multistep_smuggling_and_payload_bypass(tmp_path: Path):
     chains = [
-        # Report 101: CL.TE request smuggling caught by Engine 0 (Coraza PL1 missed)
+        # Report 101: CL.TE request smuggling caught by Engine 0
         {
             "req_id": "101:0",
             "report_id": 101,
@@ -124,22 +124,14 @@ def test_run_h1_benchmark_multistep_smuggling_and_payload_bypass(tmp_path: Path)
             "resp_body": "",
         },
     ]
-    scored = [
-        {"req_id": "101:0", "pl1_blocked": False, "pl2_blocked_sim": False, "pl2_score": 0, "pl2_rules": []},
-        {"req_id": "102:0", "pl1_blocked": False, "pl2_blocked_sim": False, "pl2_score": 0, "pl2_rules": []},
-        {"req_id": "102:1", "pl1_blocked": False, "pl2_blocked_sim": False, "pl2_score": 0, "pl2_rules": []},
-    ]
     (tmp_path / "extracted_chains.jsonl").write_text("\n".join(json.dumps(x) for x in chains) + "\n", encoding="utf-8")
-    (tmp_path / "coraza_scored.jsonl").write_text("\n".join(json.dumps(x) for x in scored) + "\n", encoding="utf-8")
 
     with patch("mtawaf.eval.h1_bench.OnnxBytePayloadModel", return_value=_DummyPayloadModel()):
         rep = run_h1_benchmark(tmp_path, payload_model_path="dummy")
 
     sub = rep["denominators"]["substantive_poc"]
     assert sub["total"] == 2
-    assert sub["coraza_pl1"] == 0
-    assert sub["combo_alert"] == 2
-    assert sub["new_over_pl1"] == 2
+    assert sub["mtawaf_alert"] == 2
     assert rep["multi_step_reports"] == 1
     assert "mtawaf HackerOne Blind Benchmark" in format_h1_benchmark_report(rep)
 
@@ -169,24 +161,6 @@ def test_h1_extractor_sqlmap_url_pairing_oob_noise_and_benign_control(tmp_path: 
 
     b_info = write_benign_control_jsonl(tmp_path / "benign_control.jsonl", per_family=5)
     assert b_info["total"] == 50
-    b_rows = [json.loads(ln) for ln in (tmp_path / "benign_control.jsonl").read_text(encoding="utf-8").splitlines()]
-    b_cz = [
-        {
-            "req_id": r["req_id"],
-            "pl1_blocked": False,
-            "pl2_blocked_sim": r["family"] in ("rest_id_lookup", "oauth_same_site_redirect"),
-            "pl2_score": 5 if r["family"] in ("rest_id_lookup", "oauth_same_site_redirect") else 0,
-            "pl2_rules": (
-                [{"id": 932236, "paranoia": 2}]
-                if r["family"] == "rest_id_lookup"
-                else ([{"id": 931130, "paranoia": 2}] if r["family"] == "oauth_same_site_redirect" else [])
-            ),
-            "pl2_matched_vars": ["ARGS_NAMES:id"] if r["family"] == "rest_id_lookup" else [],
-            "pl2_matched_data": [],
-        }
-        for r in b_rows
-    ]
-    (tmp_path / "benign_control_coraza.jsonl").write_text("\n".join(json.dumps(x) for x in b_cz) + "\n", encoding="utf-8")
     (tmp_path / "extracted_chains.jsonl").write_text(
         json.dumps(
             {
@@ -210,15 +184,14 @@ def test_h1_extractor_sqlmap_url_pairing_oob_noise_and_benign_control(tmp_path: 
         + "\n",
         encoding="utf-8",
     )
-    (tmp_path / "coraza_scored.jsonl").write_text(
-        json.dumps({"req_id": "201:0", "pl1_blocked": False, "pl2_blocked_sim": False, "pl2_score": 0, "pl2_rules": []}) + "\n",
-        encoding="utf-8",
-    )
     with patch("mtawaf.eval.h1_bench.OnnxBytePayloadModel", return_value=_DummyPayloadModel()):
         rep = run_h1_benchmark(tmp_path, payload_model_path="dummy")
     bc = rep["benign_control"]
     assert bc["total"] == 50
-    assert bc["coraza_pl2_sim_fp"] == 10
-    assert bc["combo_alert_fp"] == 0
-    assert rep["net_metrics_substantive"]["combo_alert"]["informedness"] > rep["net_metrics_substantive"]["coraza_pl2_sim"]["informedness"]
+    assert bc["mtawaf_alert_fp"] == 0
+    assert bc["mtawaf_alert_fpr"] == 0.0
+    nm = rep["net_metrics_substantive"]["mtawaf_alert"]
+    assert nm["fpr"] == 0.0
+    assert rep["miss_kinds_substantive"] == {"GATE_SKIPPED": 1}
+    assert [m["report_id"] for m in rep["substantive_misses"]] == [201]
     assert "Paired Benign Control Set" in format_h1_benchmark_report(rep)

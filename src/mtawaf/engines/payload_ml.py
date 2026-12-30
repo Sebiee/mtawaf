@@ -124,12 +124,8 @@ def should_inspect_leaf(zone: str, value: str, event: RequestEvent) -> bool:
     if zone.startswith(("JSON_KEY:", "MULTIPART_FILENAME:", "MULTIPART_MISMATCH:", "B64_DECODED:", "DATA_URI_DECODED:")):
         return True
     if "User-Agent" in zone:
-        if event.coraza.total_score > 0 and any("user-agent" in v.lower() for v in event.coraza.matched_vars):
-            return True
         return _UA_EXPLOIT_RE.search(value) is not None
     if "Referer" in zone:
-        if event.coraza.total_score > 0:
-            return True
         vl = value.lower()
         return (
             any(ch in value for ch in ("'", '"', "<", ">", ";", "(", ")", "`", "$", "{", "}", "|", "\\", "\r", "\n", "\u560d", "\uff0d", "\u010d", "\u020d"))
@@ -140,8 +136,6 @@ def should_inspect_leaf(zone: str, value: str, event: RequestEvent) -> bool:
             or _MULTIWORD_SQL_KW_RE.search(value) is not None
         )
     if zone.lower() == "request_headers:authorization":
-        if event.coraza.total_score > 0:
-            return True
         parts = value.strip().split(None, 1)
         tok = parts[1] if len(parts) == 2 and parts[0].lower() in {"bearer", "basic"} else value.strip()
         if ".." in tok or "\x00" in tok:
@@ -161,11 +155,6 @@ def should_inspect_leaf(zone: str, value: str, event: RequestEvent) -> bool:
         return True
     if _PURE_WORD_RE.match(value):
         return False
-    has_payload_crs = (
-        not event.coraza.matched_rules and event.coraza.total_score > 0
-    ) or any(rid >= 930000 for rid, _ in event.coraza.matched_rules)
-    if has_payload_crs:
-        return True
     if _SAFE_NO_SCHEME_PATH_RE.match(value) or _BASE64_TOKEN_RE.match(value):
         return False
     if (
@@ -602,7 +591,7 @@ def focus_span(text: str, width: int = 160) -> tuple[int, str]:
 
 def _leaf_priority(zone: str, value: str) -> tuple[int, int]:
     """Rank candidate leaves so exploit-prone zones and denser metacharacters run first."""
-    if zone.startswith(("JSON_KEY:", "MULTIPART_FILENAME:", "CORAZA_DATA")) or _MUST_INSPECT_RE.search(value):
+    if zone.startswith(("JSON_KEY:", "MULTIPART_FILENAME:")) or _MUST_INSPECT_RE.search(value):
         tier = 4
     elif zone.startswith(("REQUEST_URI", "QUERY_STRING", "ARGS_", "XML", "MULTIPART:", "body:", "REQUEST_BODY")):
         tier = 3
@@ -732,16 +721,12 @@ class PayloadMlEngine:
         """Score suspicious leaves and return (calibrated_score, reasons, inspected_any)."""
         if not self.enabled or self.model is None:
             return 0.0, [], False
-        if event.coraza.listed_block or (event.coraza.blocked and not event.coraza.matched_rules):
-            return 0.0, [], False
         if is_static_asset(event.method, event.path, event.query):
             return 0.0, [], False
         effective_body = body_override if body_override is not None else event.body
-        # Fast-skip clean requests with no query/body/non-standard-headers/CRS/path-markers and clean UA
+        # Fast-skip clean requests with no query/body/non-standard-headers/path-markers and clean UA
         if (
-            event.coraza.total_score == 0
-            and not event.coraza.matched_rules
-            and not event.query
+            not event.query
             and not effective_body
             and _has_only_benign_standard_headers(event)
             and not has_suspect_path_chars(event.path)

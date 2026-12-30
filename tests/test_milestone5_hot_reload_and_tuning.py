@@ -18,7 +18,7 @@ from mtawaf.engines.payload_ml import PayloadMlEngine, prepare_payload_model_rel
 from mtawaf.ext_proc import ExtProcConfig, MtawafExtProcService, _config_watch_token
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig, load_merged_config_dict
-from mtawaf.schema import CorazaSignal, DecisionTier, RequestEvent
+from mtawaf.schema import DecisionTier, RequestEvent
 from mtawaf.sidecar import create_server
 
 
@@ -99,11 +99,11 @@ def test_overrides_dir_merge_precedence_sha256_and_validation(tmp_path: Path) ->
     pol2 = PolicyConfig.from_yaml(cfg, strict=True)
     assert pol2.config_sha256 != old_sha
 
-    # Unknown top-level key rejected in strict mode
-    (ov / "03-bad.yaml").write_text("bogus_section: 123\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="unknown top-level"):
-        load_merged_config_dict(cfg, strict=True)
-    (ov / "03-bad.yaml").unlink()
+    # Unknown (e.g. retired) top-level sections are ignored, even in strict mode
+    (ov / "03-retired.yaml").write_text("bogus_section: 123\n", encoding="utf-8")
+    merged, _, _ = load_merged_config_dict(cfg, strict=True)
+    PolicyConfig.from_dict(merged, strict=True)
+    (ov / "03-retired.yaml").unlink()
 
     # Non-monotonic thresholds rejected
     (ov / "04-bad-thr.yaml").write_text(
@@ -236,21 +236,27 @@ def test_policy_profiles_specificity_modes_and_exception_rationale() -> None:
                     "name": "docs-exc",
                     "hosts": ["app.example.org"],
                     "routes": ["/api/v1/admin"],
-                    "reason_codes": ["CORAZA_INLINE_BLOCK"],
+                    "reason_codes": ["PAYLOAD_EXPLOIT_ML"],
                     "action": "downgrade_to_watch",
                     "rationale": "Temporary maintenance window",
                 }
             ],
         }
     )
-    pipe = MtawafPipeline(cfg)
+
+    class _ExploitStubModel:
+        def predict_proba(self, text: str) -> float:
+            return 0.99 if "UNION SELECT" in text.upper() else 0.0
+
+    pipe = MtawafPipeline(cfg, payload_engine=PayloadMlEngine(cfg.payload_ml, model=_ExploitStubModel()))
+    sqli = "id=1' UNION SELECT username,password FROM users--"
 
     # Global shadow still applies to unmatched host
     d_unmatched = pipe.evaluate_request(
         _ev(
             host="other.example.net",
             path="/login",
-            coraza=CorazaSignal(total_score=10, blocked=True, listed_block=True, matched_rules=[(10005, "env")]),
+            query=sqli,
         )
     )
     assert d_unmatched.intended_tier == DecisionTier.BLOCK
@@ -262,7 +268,7 @@ def test_policy_profiles_specificity_modes_and_exception_rationale() -> None:
         _ev(
             host="app.example.org",
             path="/api/v1/orders",
-            coraza=CorazaSignal(total_score=10, blocked=True, listed_block=True, matched_rules=[(10005, "env")]),
+            query=sqli,
         )
     )
     assert d_step.intended_tier == DecisionTier.BLOCK
@@ -276,7 +282,7 @@ def test_policy_profiles_specificity_modes_and_exception_rationale() -> None:
         _ev(
             host="app.example.org",
             path="/api/v1/admin",
-            coraza=CorazaSignal(total_score=10, blocked=True, listed_block=True, matched_rules=[(10005, "env")]),
+            query=sqli,
         )
     )
     assert d_exc.explain.get("profile") == "exact-host-exact-route"
@@ -288,7 +294,7 @@ def test_policy_profiles_specificity_modes_and_exception_rationale() -> None:
         _ev(
             host="sub.example.org",
             path="/api/v1/admin",
-            coraza=CorazaSignal(total_score=10, blocked=True, listed_block=True, matched_rules=[(10005, "env")]),
+            query=sqli,
         )
     )
     assert d_glob.explain.get("profile") == "glob-host-exact-route"
@@ -335,10 +341,6 @@ def test_inline_reload_dry_run_log_and_enforce_modes(tmp_path: Path) -> None:
             client_kind="regular",
             actor_id="alice",
             prev_route="/",
-            coraza_total_score=0,
-            coraza_blocked=False,
-            coraza_listed_block=False,
-            crs_score=0.0,
             burst_score=0.0,
             ueba_score=0.45,
             payload_score=0.0,
@@ -407,7 +409,7 @@ def test_mtawaf_tune_cli_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixtur
         "  watch_score_threshold: 0.20\n",
         encoding="utf-8",
     )
-    # Create a benign request that scores alert via CRS or protocol deviation, here just a clean + flagged JSONL
+    # Create a benign request that scores alert via protocol deviation, here just a clean + flagged JSONL
     log_p.write_text(
         json.dumps(
             {

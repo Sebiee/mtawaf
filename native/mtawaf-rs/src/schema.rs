@@ -1,4 +1,4 @@
-//! Canonical telemetry, Coraza signal, reason, and decision schemas matching `src/mtawaf/schema.py`.
+//! Canonical telemetry, reason, and decision schemas matching `src/mtawaf/schema.py`.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -71,51 +71,6 @@ impl<'de> Deserialize<'de> for ClientKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WafBodiesMode {
-    Off,
-    #[default]
-    Log,
-    Reject,
-}
-
-impl WafBodiesMode {
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            WafBodiesMode::Off => "off",
-            WafBodiesMode::Log => "log",
-            WafBodiesMode::Reject => "reject",
-        }
-    }
-
-    #[inline]
-    pub fn from_str_lossy(s: &str) -> Self {
-        let t = s.trim();
-        if t.eq_ignore_ascii_case("off") {
-            WafBodiesMode::Off
-        } else if t.eq_ignore_ascii_case("reject") {
-            WafBodiesMode::Reject
-        } else {
-            WafBodiesMode::Log
-        }
-    }
-}
-
-impl Serialize for WafBodiesMode {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for WafBodiesMode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = Option::<String>::deserialize(deserializer)?;
-        Ok(s.as_deref().map_or(WafBodiesMode::Log, WafBodiesMode::from_str_lossy))
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionTier {
@@ -168,48 +123,6 @@ impl DecisionTier {
             DecisionTier::Throttle,
             DecisionTier::Block,
         ]
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CorazaSignal {
-    #[serde(default)]
-    pub total_score: i32,
-    #[serde(default)]
-    pub blocked: bool,
-    #[serde(default)]
-    pub listed_block: bool,
-    #[serde(default)]
-    pub matched_rules: Vec<(i64, String)>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub paranoia_levels: Vec<i32>,
-    #[serde(default)]
-    pub matched_vars: Vec<String>,
-    #[serde(default)]
-    pub matched_data: Vec<String>,
-    #[serde(default)]
-    pub body_errors: Vec<String>,
-    #[serde(default)]
-    pub pl1_score: i32,
-    #[serde(default)]
-    pub evaluated: bool,
-}
-
-impl CorazaSignal {
-    #[inline]
-    pub fn max_paranoia(&self) -> i32 {
-        self.paranoia_levels.iter().copied().max().unwrap_or(0)
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.matched_rules.is_empty()
-            && self.total_score == 0
-            && !self.blocked
-            && !self.listed_block
-            && self.body_errors.is_empty()
     }
 }
 
@@ -279,8 +192,6 @@ pub struct RequestEvent {
     #[serde(default)]
     pub response_body: String,
     #[serde(default)]
-    pub coraza: CorazaSignal,
-    #[serde(default)]
     pub geo: Option<GeoInfo>,
     #[serde(default)]
     pub client_kind: ClientKind,
@@ -293,7 +204,7 @@ pub struct RequestEvent {
     #[serde(skip)]
     pub last_had_env_dev: Option<bool>,
     #[serde(skip)]
-    pub last_eff_crs: Option<i32>,
+    pub last_attack_signal: Option<i32>,
 }
 
 #[inline]
@@ -453,7 +364,7 @@ pub struct DecisionExplain {
     pub threshold: Option<f64>,
     pub rule_tier: DecisionTier,
     pub client_kind: ClientKind,
-    pub scores: [(&'static str, f64); 9],
+    pub scores: [(&'static str, f64); 8],
     pub profile: String,
     pub cap: &'static str,
     pub not_enforced: Option<Cow<'static, str>>,
@@ -471,7 +382,7 @@ impl Default for DecisionExplain {
             threshold: None,
             rule_tier: DecisionTier::Allow,
             client_kind: ClientKind::Other,
-            scores: [("", 0.0); 9],
+            scores: [("", 0.0); 8],
             profile: String::new(),
             cap: "",
             not_enforced: None,
@@ -495,7 +406,7 @@ impl DecisionExplain {
         self.threshold = None;
         self.rule_tier = DecisionTier::Allow;
         self.client_kind = ClientKind::Other;
-        self.scores = [("", 0.0); 9];
+        self.scores = [("", 0.0); 8];
         self.profile.clear();
         self.cap = "";
         self.not_enforced = None;
@@ -554,7 +465,6 @@ pub struct Decision {
     pub tier: DecisionTier,
     pub intended_tier: DecisionTier,
     pub risk_score: f64,
-    pub crs_score: f64,
     pub burst_score: f64,
     pub ueba_score: f64,
     pub payload_score: f64,
@@ -578,8 +488,6 @@ pub struct Decision {
     pub trace_id: String,
     pub raw_path: String,
     pub raw_query: String,
-    pub coraza_rules: Vec<i64>,
-    pub coraza_matched_data: String,
     pub explain: DecisionExplain,
 }
 
@@ -632,7 +540,6 @@ impl Decision {
         use crate::normalizer::safe_log_snippet;
 
         let mut scores = Map::new();
-        scores.insert("crs_disambiguator".into(), Value::from(round_n(self.crs_score, 4)));
         scores.insert("burst_abuse".into(), Value::from(round_n(self.burst_score, 4)));
         scores.insert("ueba".into(), Value::from(round_n(self.ueba_score, 4)));
         scores.insert("payload_ml".into(), Value::from(round_n(self.payload_score, 4)));
@@ -755,13 +662,7 @@ impl Decision {
             .iter()
             .find(|r| !r.sample.is_empty())
             .map(|r| r.sample.clone())
-            .unwrap_or_else(|| {
-                if !self.coraza_matched_data.is_empty() {
-                    safe_log_snippet(&self.coraza_matched_data, 180)
-                } else {
-                    String::new()
-                }
-            });
+            .unwrap_or_default();
 
         let prefix = if self.shadow_mode {
             format!("[shadow:{}]", self.intended_tier.as_str())
@@ -824,12 +725,6 @@ impl Decision {
 
         let reason_codes: BTreeSet<&str> = self.reasons.iter().map(|r| r.code.as_ref()).collect();
         let reason_codes_csv = reason_codes.into_iter().collect::<Vec<_>>().join(",");
-        let coraza_rules_csv = self
-            .coraza_rules
-            .iter()
-            .map(|r| r.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
 
         let ts_ms = (self.event_ts * 1000.0) as i64;
         let uid = if !self.request_id.is_empty() {
@@ -910,8 +805,6 @@ impl Decision {
                 "top_reason": top_reason.map(|r| r.code.as_ref()).unwrap_or(""),
                 "top_detail": top_reason.map(|r| truncate_chars(&r.detail, 360)).unwrap_or(""),
                 "matched_sample": matched_sample,
-                "coraza_rules": coraza_rules_csv,
-                "coraza_data": safe_log_snippet(&self.coraza_matched_data, 200),
                 "user_agent": truncate_chars(&self.user_agent, 120)
             }),
         };
@@ -929,7 +822,6 @@ mod tests {
             tier: DecisionTier::Allow,
             intended_tier: DecisionTier::Alert,
             risk_score: 0.55,
-            crs_score: 0.0,
             burst_score: 0.0,
             ueba_score: 0.0,
             payload_score: 0.55,
@@ -968,8 +860,6 @@ mod tests {
             trace_id: "0123456789abcdef0123456789abcdef".into(),
             raw_path: "/search".into(),
             raw_query: "q=1".into(),
-            coraza_rules: vec![942100],
-            coraza_matched_data: "1 UNION SELECT".into(),
             explain: DecisionExplain::default(),
         };
         let s = dec.to_ocsf_json();

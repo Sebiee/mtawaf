@@ -1,4 +1,4 @@
-use crate::crs_abuse::GbdtBooster;
+use crate::burst_abuse::GbdtBooster;
 use crate::normalizer::{
     extract_response_tokens, has_static_asset_extension, id_entropy_bits, is_api_token_query_key,
     is_static_asset, normalize_route, resource_family, sha256_hex_prefix,

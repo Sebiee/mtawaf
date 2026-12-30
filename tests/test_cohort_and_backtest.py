@@ -227,7 +227,7 @@ def test_single_ja4_botnet_in_asn_does_not_escalate_to_ban_other_browsers_in_sam
                 geo=GeoInfo(country="NL", asn=49981, is_vpn_or_dc=True),
             )
         )
-        # Mark bad signal via burst/CRS on subsequent events
+        # Mark bad signal via burst on subsequent events
         p.cohort_engine.observe_and_score(
             RequestEvent(
                 ts=t0 + 401 + i * 2.0,
@@ -322,7 +322,7 @@ def test_observe_upstream_block_feeds_cohort_engine() -> None:
                 method="GET",
                 host=host,
                 path=f"/.env.{i}",
-                tls_ja4="t13d_coraza_bot",
+                tls_ja4="t13d_scanner_bot",
                 geo=GeoInfo(country="NL", asn=49981 + (i % 3), is_vpn_or_dc=True),
             ),
             406,
@@ -335,7 +335,7 @@ def test_observe_upstream_block_feeds_cohort_engine() -> None:
             method="GET",
             host=host,
             path="/api/items",
-            tls_ja4="t13d_coraza_bot",
+            tls_ja4="t13d_scanner_bot",
             geo=GeoInfo(country="DE", asn=14061, is_vpn_or_dc=True),
         )
     )

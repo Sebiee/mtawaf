@@ -1,9 +1,9 @@
 pub mod active_defense;
 pub mod backtest;
+pub mod body_limits;
+pub mod burst_abuse;
 pub mod capability;
 pub mod cohort;
-pub mod coraza;
-pub mod crs_abuse;
 pub mod ffi;
 pub mod geo;
 pub mod grpc;

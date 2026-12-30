@@ -4,7 +4,7 @@ Supports both:
 - Inline gating of synthesized non-IP cohort mitigation predicates against a rolling
   per-host ring buffer before activating temporary block/step-up rules.
 - Offline evaluation of any candidate TrafficPredicate (custom WAF rule, header/path
-  rule, CRS rule, or enforcement change) against historical benign & attack samples.
+  rule, or enforcement change) against historical benign & attack samples.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from typing import Any, Iterable, Iterator
 
 from mtawaf.normalizer import normalize_route
 from mtawaf.policy import PolicyConfig, apply_exceptions, combine_decision, reason_capability_key
-from mtawaf.schema import CorazaSignal, DecisionTier, Reason, RequestEvent
+from mtawaf.schema import DecisionTier, Reason, RequestEvent
 
 
 def extract_path_prefix(path: str) -> str:
@@ -82,7 +82,6 @@ class TrafficSummary:
     ua_family: str
     client_kind: str
     status: int
-    coraza_rules: tuple[int, ...] = ()
     header_names: tuple[str, ...] = ()
     ip_prefix: str = ""
     is_benign: bool = True
@@ -92,7 +91,6 @@ class TrafficSummary:
         route = event.route_template or normalize_route(event.path)[0]
         geo = event.geo
         hdrs = tuple(sorted({k.lower() for k in event.headers})) if event.headers else ()
-        rids = tuple(sorted({int(rid) for rid, _ in event.coraza.matched_rules})) if event.coraza.matched_rules else ()
         return cls(
             ts=float(event.ts),
             host=event.host.lower(),
@@ -106,7 +104,6 @@ class TrafficSummary:
             ua_family=ua_family_token(event.user_agent),
             client_kind=event.client_kind or "other",
             status=int(event.status),
-            coraza_rules=rids,
             header_names=hdrs,
             ip_prefix=ip_prefix_token(event.client_ip),
             is_benign=bool(is_benign),
@@ -126,7 +123,6 @@ class TrafficSummary:
             "ua_family": self.ua_family,
             "client_kind": self.client_kind,
             "status": self.status,
-            "coraza_rules": list(self.coraza_rules),
             "header_names": list(self.header_names),
             "ip_prefix": self.ip_prefix,
             "is_benign": self.is_benign,
@@ -148,7 +144,6 @@ class TrafficSummary:
             ua_family=str(d.get("ua_family", "")),
             client_kind=str(d.get("client_kind", "other")),
             status=int(d.get("status", 200)),
-            coraza_rules=tuple(int(x) for x in (d.get("coraza_rules") or ())),
             header_names=tuple(str(x).lower() for x in (d.get("header_names") or ())),
             ip_prefix=str(d.get("ip_prefix", "")),
             is_benign=bool(d.get("is_benign", True)),
@@ -169,7 +164,6 @@ class TrafficPredicate:
     route_template: str | None = None
     ua_family: str | None = None
     header_name: str | None = None
-    coraza_rule_id: int | None = None
     ip_prefix: str | None = None
     exclude_internal: bool = True
 
@@ -197,8 +191,6 @@ class TrafficPredicate:
         if self.ua_family is not None and rec.ua_family != self.ua_family:
             return False
         if self.header_name is not None and self.header_name.lower() not in rec.header_names:
-            return False
-        if self.coraza_rule_id is not None and self.coraza_rule_id not in rec.coraza_rules:
             return False
         if self.ip_prefix is not None and rec.ip_prefix != self.ip_prefix:
             return False
@@ -237,9 +229,6 @@ class TrafficPredicate:
             hl = self.header_name.lower()
             if not any(k.lower() == hl for k in event.headers):
                 return False
-        if self.coraza_rule_id is not None:
-            if not any(int(rid) == self.coraza_rule_id for rid, _ in event.coraza.matched_rules):
-                return False
         if self.ip_prefix is not None and ip_prefix_token(event.client_ip) != self.ip_prefix:
             return False
         return True
@@ -255,7 +244,6 @@ class TrafficPredicate:
                 self.is_vpn_or_dc,
                 self.ua_family,
                 self.header_name,
-                self.coraza_rule_id,
                 self.ip_prefix,
             )
         )
@@ -272,7 +260,6 @@ class TrafficPredicate:
             self.route_template,
             self.ua_family,
             self.header_name,
-            self.coraza_rule_id,
             self.ip_prefix,
         )
         return sum(1 for v in vals if v is not None)
@@ -290,7 +277,6 @@ class TrafficPredicate:
             ("rt", self.route_template),
             ("ua", self.ua_family),
             ("hdr", self.header_name.lower() if self.header_name is not None else None),
-            ("crs", self.coraza_rule_id),
             ("ippfx", self.ip_prefix),
         ):
             if val is not None:
@@ -382,7 +368,6 @@ class TrafficPredicate:
             "route_template": self.route_template,
             "ua_family": self.ua_family,
             "header_name": self.header_name,
-            "coraza_rule_id": self.coraza_rule_id,
             "ip_prefix": self.ip_prefix,
             "exclude_internal": self.exclude_internal,
         }
@@ -390,7 +375,6 @@ class TrafficPredicate:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "TrafficPredicate":
         asn_raw = d.get("asn")
-        crs_raw = d.get("coraza_rule_id")
         return cls(
             host=d.get("host"),
             tls_ja4=d.get("tls_ja4"),
@@ -402,7 +386,6 @@ class TrafficPredicate:
             route_template=d.get("route_template"),
             ua_family=d.get("ua_family"),
             header_name=d.get("header_name"),
-            coraza_rule_id=int(crs_raw) if crs_raw is not None else None,
             ip_prefix=d.get("ip_prefix"),
             exclude_internal=bool(d.get("exclude_internal", True)),
         )
@@ -681,10 +664,6 @@ class DecisionSnapshot:
     client_kind: str
     actor_id: str
     prev_route: str
-    coraza_total_score: int
-    coraza_blocked: bool
-    coraza_listed_block: bool
-    crs_score: float
     burst_score: float
     ueba_score: float
     payload_score: float
@@ -711,11 +690,6 @@ class DecisionSnapshot:
             method=self.method,
             path=self.path,
             route_template=self.route_template,
-            coraza=CorazaSignal(
-                total_score=self.coraza_total_score,
-                blocked=self.coraza_blocked,
-                listed_block=self.coraza_listed_block,
-            ),
         )
 
     def to_reasons(self) -> list[Reason]:
@@ -775,7 +749,6 @@ def _eval_snapshot_with_cfg(cfg: PolicyConfig, snap: DecisionSnapshot, ev: Reque
     enf, intended, risk = combine_decision(
         eff,
         ev,
-        crs_score=snap.crs_score,
         burst_score=snap.burst_score,
         ueba_score=snap.ueba_score,
         payload_score=snap.payload_score,
@@ -794,8 +767,7 @@ def _eval_snapshot_with_cfg(cfg: PolicyConfig, snap: DecisionSnapshot, ev: Reque
             eff,
             ev,
             prev_route=snap.prev_route,
-            crs_score=snap.crs_score,
-            burst_score=snap.burst_score,
+                burst_score=snap.burst_score,
             ueba_score=snap.ueba_score,
             payload_score=snap.payload_score,
             reasons=rs,
@@ -821,7 +793,7 @@ def dry_run_policy_change(
     *,
     max_samples: int = 20,
 ) -> PolicyDryRunReport:
-    """Re-evaluate recent DecisionSnapshots under old_cfg vs new_cfg without rerunning ML/Coraza."""
+    """Re-evaluate recent DecisionSnapshots under old_cfg vs new_cfg without rerunning the engines."""
     total = 0
     benign_total = 0
     benign_esc = 0

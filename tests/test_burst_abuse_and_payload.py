@@ -1,8 +1,8 @@
-"""Tests for Engine 1 (CRS disambiguator + burst abuse) and Engine 3 (payload ML)."""
+"""Tests for Engine 1 (burst abuse) and Engine 3 (payload ML)."""
 
-from mtawaf.engines.crs_abuse import BurstAbuseTracker, CrsDisambiguator, RouteBaselineStore
+from mtawaf.engines.burst_abuse import BurstAbuseTracker, RouteBaselineStore
 from mtawaf.engines.payload_ml import PureNumpyCharPayloadModel
-from mtawaf.schema import CorazaSignal, RequestEvent
+from mtawaf.schema import RequestEvent
 
 
 def test_burst_abuse_idor_and_fuzzing():
@@ -43,36 +43,6 @@ def test_pure_numpy_char_payload_model_separates_sqli_from_prose():
 
     assert model.predict_proba("1'/*!50000UNION*//*!50000SELECT*/password FROM users--") > 0.70
     assert model.predict_proba("Documentation note: use prepared statements instead of SELECT * FROM users.") < 0.35
-
-
-def test_crs_disambiguator_suppresses_known_fp_route():
-    rb = RouteBaselineStore()
-    for i in range(10):
-        rb.observe_benign(
-            RequestEvent(
-                ts=1000.0 + i,
-                client_ip="198.51.100.1",
-                method="POST",
-                host="app.example.org",
-                path="/portal/home",
-                body="appForm:manageUsers:section=./views/view.xhtml",
-                coraza=CorazaSignal(total_score=5, matched_rules=[(941130, "XSS")], paranoia_levels=[1]),
-                client_kind="regular",
-            )
-        )
-    dis = CrsDisambiguator(route_baselines=rb)
-    fp_ev = RequestEvent(
-        ts=2000.0,
-        client_ip="198.51.100.2",
-        method="POST",
-        host="app.example.org",
-        path="/portal/home",
-        body="appForm:manageUsers:section=./views/other.xhtml",
-        coraza=CorazaSignal(total_score=5, matched_rules=[(941130, "XSS")], paranoia_levels=[1]),
-        client_kind="regular",
-    )
-    sc, _ = dis.score(fp_ev, payload_ml_score=0.05)
-    assert sc <= 0.25
 
 
 def test_idor_route_baseline_suppresses_regular_batch_fetch():
@@ -117,29 +87,11 @@ def test_idor_route_baseline_suppresses_regular_batch_fetch():
     assert "IDOR_ENUMERATION" in codes
 
 
-def test_suppressed_crs_route_fp_does_not_trigger_repeated_crs_probing():
-    from mtawaf.pipeline import MtawafPipeline
-    from mtawaf.policy import PolicyConfig
-
-    p = MtawafPipeline(PolicyConfig(shadow_mode=True))
+def test_repeated_attack_flagged_requests_trigger_repeated_probing_only_with_attack_signal():
+    tracker = BurstAbuseTracker()
     t = 1_730_000_000.0
-    # Warm up /soap/endpoint as a known-noisy route (rule 920420 fires on 100% of benign 200 OK traffic)
-    warmup = [
-        RequestEvent(
-            ts=t + i,
-            client_ip=f"198.51.100.{10 + (i % 3)}",
-            method="POST",
-            host="ws.example.org",
-            path="/soap/endpoint",
-            status=200,
-            client_kind="regular",
-            coraza=CorazaSignal(total_score=5, matched_rules=[(920420, "Request content type is not allowed")], paranoia_levels=[1]),
-        )
-        for i in range(10)
-    ]
-    p.calibrate_benign(warmup)
 
-    # New external client hitting /soap/endpoint 6 times with benign payload & 200 OK -> NOT flagged as REPEATED_CRS_PROBING
+    # External client, 6 benign 200 OK requests without attack signal -> NOT flagged
     for i in range(6):
         ev = RequestEvent(
             ts=t + 100 + i,
@@ -148,12 +100,11 @@ def test_suppressed_crs_route_fp_does_not_trigger_repeated_crs_probing():
             host="ws.example.org",
             path="/soap/endpoint",
             status=200,
-            coraza=CorazaSignal(total_score=5, matched_rules=[(920420, "Request content type is not allowed")], paranoia_levels=[1]),
         )
-        dec = p.process_event(ev)
-        assert not any(r.code == "REPEATED_CRS_PROBING" for r in dec.reasons)
+        _, rs = tracker.score_and_update(ev, attack_score=0)
+        assert not any(r.code == "REPEATED_PROBING" for r in rs)
 
-    # Unknown route /admin/probe with CRS hits -> STILL triggers REPEATED_CRS_PROBING
+    # Unknown route probed 6 times with attack-flagged payloads -> REPEATED_PROBING
     codes: set[str] = set()
     for i in range(6):
         ev_atk = RequestEvent(
@@ -164,8 +115,7 @@ def test_suppressed_crs_route_fp_does_not_trigger_repeated_crs_probing():
             path="/admin/probe",
             query="q=test",
             status=404,
-            coraza=CorazaSignal(total_score=5, matched_rules=[(942100, "SQL Injection")], paranoia_levels=[1]),
         )
-        dec_atk = p.process_event(ev_atk)
-        codes.update(r.code for r in dec_atk.reasons)
-    assert "REPEATED_CRS_PROBING" in codes
+        _, rs = tracker.score_and_update(ev_atk, attack_score=5)
+        codes.update(r.code for r in rs)
+    assert "REPEATED_PROBING" in codes

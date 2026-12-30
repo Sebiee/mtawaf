@@ -54,7 +54,6 @@ impl CohortSnapshot {
             ua_family: self.dominant_ua_family.clone(),
             client_kind: crate::schema::ClientKind::Other,
             status: 400,
-            coraza_rules: Vec::new(),
             header_names: Vec::new(),
             ip_prefix: self.dominant_ip_prefix.clone(),
             is_benign: false,
@@ -455,7 +454,7 @@ impl CohortCampaignEngine {
             if bad_ips.len() >= self.min_bad_signal_ips && n_bad >= self.min_bad_signal_events {
                 score = 0.86;
                 desired_act = "block";
-                triggered = format!("exploit/CRS pressure ({n_bad} events across {} IPs)", bad_ips.len());
+                triggered = format!("exploit pressure ({n_bad} events across {} IPs)", bad_ips.len());
             } else if n_5xx >= self.min_5xx_events && ips_5xx.len() >= self.min_5xx_ips && base_5xx < 0.10 {
                 score = 0.84;
                 desired_act = "block";

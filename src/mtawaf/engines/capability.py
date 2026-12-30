@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from mtawaf.engines.crs_abuse import PureNumpyBooster
+from mtawaf.engines.gbdt import PureNumpyBooster
 from mtawaf.normalizer import (
     API_TOKEN_QUERY_KEYS,
     extract_response_tokens,

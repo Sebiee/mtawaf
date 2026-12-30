@@ -290,7 +290,7 @@ class CohortCampaignEngine:
             if len(bad_ips) >= self.min_bad_signal_ips and n_bad >= self.min_bad_signal_events:
                 score = 0.86
                 desired_act = "block"
-                triggered = f"exploit/CRS pressure ({n_bad} events across {len(bad_ips)} IPs)"
+                triggered = f"exploit pressure ({n_bad} events across {len(bad_ips)} IPs)"
             elif n_5xx >= self.min_5xx_events and len(ips_5xx) >= self.min_5xx_ips and base_5xx < 0.10:
                 score = 0.84
                 desired_act = "block"

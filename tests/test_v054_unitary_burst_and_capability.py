@@ -1,4 +1,4 @@
-"""Tests for v0.5.4 unitary capability, API token principal, 201 upsert, and cross-host CRS burst fixes."""
+"""Tests for v0.5.4 unitary capability, API token principal, 201 upsert, and cross-host probing burst fixes."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import json
 from mtawaf.normalizer import extract_bearer_principal, id_entropy_bits
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, DecisionTier, RequestEvent
+from mtawaf.schema import DecisionTier, RequestEvent
 
 
 def _sha256_id(tag: str) -> str:
@@ -43,12 +43,11 @@ def test_extract_bearer_principal_headers_and_rfc6750_query():
     assert id_entropy_bits("550e8400-e29b-41d4-a716-446655440000") >= 96.0
 
 
-def test_cross_host_repeated_crs_probing_semantics():
+def test_cross_host_repeated_probing_semantics():
     pipe = MtawafPipeline(PolicyConfig(shadow_mode=True))
     t = 1_730_000_000.0
-    crs_hit = CorazaSignal(total_score=10, blocked=True, matched_rules=[(930130, "LFI")])
 
-    # 1. Single-host CRS noise on cms.example: clean request on portal.example is NOT throttled
+    # 1. Single-host upstream blocks on cms.example: clean request on portal.example is NOT throttled
     ip_nat = "198.51.100.10"
     for i in range(4):
         pipe.observe_upstream_block(
@@ -58,78 +57,40 @@ def test_cross_host_repeated_crs_probing_semantics():
                 method="GET",
                 host="cms.example",
                 path=f"/data:image/png;{i}",
-                coraza=crs_hit,
             ),
             406,
         )
     dec_same = pipe.evaluate_request(
         RequestEvent(ts=t + 10, client_ip=ip_nat, method="GET", host="cms.example", path="/home")
     )
-    assert "REPEATED_CRS_PROBING" in {r.code for r in dec_same.reasons}
+    assert "REPEATED_PROBING" in {r.code for r in dec_same.reasons}
 
     dec_other_clean = pipe.evaluate_request(
         RequestEvent(ts=t + 11, client_ip=ip_nat, method="GET", host="portal.example", path="/home")
     )
-    assert "REPEATED_CRS_PROBING" not in {r.code for r in dec_other_clean.reasons}
+    assert "REPEATED_PROBING" not in {r.code for r in dec_other_clean.reasons}
 
-    # As soon as a 2nd host also sees a CRS hit, horizontal probing triggers globally
+    # As soon as a 2nd host also sees an upstream block, horizontal probing triggers globally
     pipe.observe_upstream_block(
-        RequestEvent(ts=t + 12, client_ip=ip_nat, method="GET", host="portal.example", path="/.env", coraza=crs_hit),
+        RequestEvent(ts=t + 12, client_ip=ip_nat, method="GET", host="portal.example", path="/.env"),
         406,
     )
     dec_third = pipe.evaluate_request(
         RequestEvent(ts=t + 13, client_ip=ip_nat, method="GET", host="portal.example", path="/")
     )
-    assert "REPEATED_CRS_PROBING" in {r.code for r in dec_third.reasons}
+    assert "REPEATED_PROBING" in {r.code for r in dec_third.reasons}
 
     # 2. Pure horizontal spraying (2 hits host A + 2 hits host B) throttles host C
     ip_scan = "203.0.113.77"
     for i, h in enumerate(("a.example", "a.example", "b.example", "b.example")):
         pipe.observe_upstream_block(
-            RequestEvent(ts=t + 100 + i, client_ip=ip_scan, method="GET", host=h, path="/.env", coraza=crs_hit),
+            RequestEvent(ts=t + 100 + i, client_ip=ip_scan, method="GET", host=h, path="/.env"),
             406,
         )
     dec_c = pipe.evaluate_request(
         RequestEvent(ts=t + 110, client_ip=ip_scan, method="GET", host="c.example", path="/index.html")
     )
-    assert "REPEATED_CRS_PROBING" in {r.code for r in dec_c.reasons}
-
-
-def test_ext_proc_route_baseline_fp_prior_parity_with_process_event():
-    pipe = MtawafPipeline(PolicyConfig(shadow_mode=True))
-    t = 1_730_000_000.0
-    noisy = CorazaSignal(total_score=5, matched_rules=[(942100, "SQLi FP")], tags=["attack-sqli"])
-    for i in range(40):
-        ev = RequestEvent(
-            ts=t + i,
-            client_ip=f"198.51.100.{20 + (i % 5)}",
-            method="GET",
-            host="app.example",
-            path="/legacy/search",
-            coraza=noisy,
-            status=200,
-            client_kind="regular",
-        )
-        pipe.route_baselines.observe_benign(ev)
-
-    # New external client hitting the chronically noisy route via ext_proc request+response path
-    # should discount accumulated effective_crs_score identically to process_event.
-    for i in range(6):
-        ev = RequestEvent(
-            ts=t + 200 + i,
-            client_ip="203.0.113.50",
-            method="GET",
-            host="app.example",
-            path="/legacy/search",
-            request_id=f"req-{i}",
-            coraza=noisy,
-        )
-        pipe.evaluate_request(ev)
-        pipe.observe_response(ev, 200, 128)
-    w = pipe.burst_tracker._by_ip.get("203.0.113.50")
-    assert w is not None
-    # Raw would be 6 * 5 = 30; with fp_prior=1.0 discount (0.15x) it is <= 6 (or 0 if crs_score <= 0.20)
-    assert w.sum_crs < 8
+    assert "REPEATED_PROBING" in {r.code for r in dec_c.reasons}
 
 
 def test_client_addressed_check_then_create_upsert_allowed_and_earns_trust():

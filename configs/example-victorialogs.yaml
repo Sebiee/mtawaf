@@ -1,5 +1,5 @@
 # Example configuration for read-only replay against VictoriaLogs
-# (Envoy Gateway JSON access logs + Coraza WASM logs)
+# (Envoy Gateway JSON access logs)
 
 shadow_mode: true
 state_db_path: ":memory:"
@@ -12,7 +12,6 @@ victorialogs:
   # Leave url null when passing --kubeconfig on the CLI (so kubectl port-forward is used).
   # Or set e.g. url: "http://127.0.0.1:9428" if you already have a local port-forward running.
   url: null
-  coraza_tenant: 0
   access_tenants:
     - 0
     - 1
@@ -27,8 +26,6 @@ victorialogs:
   # port: 9428
   # ingress_query: "gateway.ingress:=true"
   # public_pod_filter: "gateway.pod:public*"
-  # coraza_query: 'k8s.namespace.name:=gateway k8s.container.name:=envoy "Coraza:"'
-  # coraza_public_pod_filter: "k8s.pod.name:public*"
 
 ueba:
   sensitive_route_patterns:
@@ -42,10 +39,6 @@ ueba:
 # geo:
 #   city_mmdb: "data/geoip/city.mmdb"
 #   asn_mmdb: "data/geoip/asn.mmdb"
-
-# Optional locally-trained Engine 1 GBDT + route baseline bundle (`mtawaf train-crs-local`)
-# crs_abuse:
-#   model_dir: "models/crs_gbdt_v1"
 
 # Optional continuous live shadow poller settings (`mtawaf shadow`):
 # shadow:

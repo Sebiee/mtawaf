@@ -10,7 +10,6 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SKIP_FILES = {
     "native/mtawaf-rs/Cargo.lock",
-    "native/libcoraza/go.sum",
     "src/mtawaf/engines/capability_gbdt_v1.json",
     "tests/test_public_repo_hygiene.py",
 }

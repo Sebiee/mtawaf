@@ -81,7 +81,7 @@ def _ev(kind: str = "other") -> RequestEvent:
 def test_explain_names_the_rule_driver_and_threshold():
     cfg = PolicyConfig(shadow_mode=True)
     ex: dict = {}
-    enforced, intended, _ = combine_decision(cfg, _ev(), crs_score=0.0, burst_score=0.75, ueba_score=0.3,
+    enforced, intended, _ = combine_decision(cfg, _ev(), burst_score=0.75, ueba_score=0.3,
                                              payload_score=0.1, reasons=[], explain=ex)
     assert intended == DecisionTier.THROTTLE and enforced == DecisionTier.ALLOW
     assert ex["rule"] == "burst_ge_throttle" and ex["driver"] == "burst_abuse"
@@ -93,7 +93,7 @@ def test_explain_names_the_rule_driver_and_threshold():
 def test_explain_records_the_internal_cap():
     cfg = PolicyConfig(shadow_mode=False)
     ex: dict = {}
-    _, intended, _ = combine_decision(cfg, _ev("internal"), crs_score=0.0, burst_score=0.0, ueba_score=0.0,
+    _, intended, _ = combine_decision(cfg, _ev("internal"), burst_score=0.0, ueba_score=0.0,
                                       payload_score=0.95, reasons=[], explain=ex)
     assert intended == DecisionTier.ALERT
     assert ex["rule"] == "exploit_ge_block" and ex["driver"] == "payload_ml" and ex["rule_tier"] == "block"

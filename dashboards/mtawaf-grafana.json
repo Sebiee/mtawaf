@@ -1,7 +1,7 @@
 {
   "uid": "mtawaf",
   "title": "mtawaf",
-  "description": "mtawaf Envoy ext_proc + Coraza inline bridge: latency, decisions by tier, reason codes, errors, top offending IPs/routes, and live OCSF findings.",
+  "description": "mtawaf Envoy ext_proc WAF: latency, decisions by tier, reason codes, errors, top offending IPs/routes, and live OCSF findings.",
   "tags": ["waf", "mtawaf", "security"],
   "editable": true,
   "graphTooltip": 1,
@@ -117,11 +117,11 @@
     {
       "id": 7,
       "type": "stat",
-      "title": "Coraza Inline (1h)",
+      "title": "Body Limit Hits (1h)",
       "datasource": { "type": "prometheus", "uid": "${prom}" },
       "gridPos": { "x": 20, "y": 1, "w": 4, "h": 4 },
       "targets": [
-        { "expr": "sum(increase(mtawaf_ext_proc_coraza_inline_total[1h]))", "refId": "A" }
+        { "expr": "sum(increase(mtawaf_reason_code_total{code=\"PROTOCOL_BODY_LIMIT_EXCEEDED\"}[1h])) or vector(0)", "refId": "A" }
       ],
       "fieldConfig": { "defaults": { "decimals": 0 } }
     },

@@ -49,7 +49,6 @@ class ShadowConfig:
     warmup_minutes: int = 30
     warmup_limit: int = 100_000
     regular_refresh_sec: float = 900.0
-    coraza_pad_sec: float = 3.0
 
     # Output
     min_emit_tier: str = "alert"
@@ -73,15 +72,12 @@ class ShadowConfig:
 
     # VictoriaLogs query/filter parameters
     access_tenants: tuple[int, ...] = (0, 1)
-    coraza_tenant: int = 0
     public_only: bool = False
     host: str | None = None
     limit: int = 0
     regular_min_ok: int = 5
     ingress_query: str = "gateway.ingress:=true"
     public_pod_filter: str = "gateway.pod:public*"
-    coraza_query: str = 'k8s.namespace.name:=gateway k8s.container.name:=envoy "Coraza:"'
-    coraza_public_pod_filter: str = "k8s.pod.name:public*"
 
 
 class ShadowPoller:
@@ -120,8 +116,6 @@ class ShadowPoller:
         self.consecutive_errors: int = 0
         self.last_poll_duration_sec: float = 0.0
         self.findings_emitted_total: int = 0
-        self.coraza_attached_total: int = 0
-        self.coraza_unmatched_total: int = 0
 
         self._findings_fh: TextIO | None = None
         if self.cfg.findings_file:
@@ -212,7 +206,7 @@ class ShadowPoller:
         warm_clean = 0
         if self.cfg.warmup_minutes > 0:
             start_ts = max(0.0, end_ts - float(self.cfg.warmup_minutes) * 60.0)
-            events, _ = fetch_victorialogs_window(
+            events = fetch_victorialogs_window(
                 self.client,
                 start_ts=start_ts,
                 end_ts=end_ts,
@@ -222,25 +216,14 @@ class ShadowPoller:
                 limit=self.cfg.warmup_limit,
                 public_only=self.cfg.public_only,
                 access_tenants=self.cfg.access_tenants,
-                coraza_tenant=self.cfg.coraza_tenant,
                 host=self.cfg.host,
                 ingress_query=self.cfg.ingress_query,
                 public_pod_filter=self.cfg.public_pod_filter,
-                coraza_query=self.cfg.coraza_query,
-                coraza_public_pod_filter=self.cfg.coraza_public_pod_filter,
-                coraza_pad_sec=self.cfg.coraza_pad_sec,
                 geo=self.pipeline.geo,
                 verbose=False,
             )
             warm_total = len(events)
-            clean_events = [
-                ev
-                for ev in events
-                if ev.client_kind in ("regular", "internal")
-                and not ev.coraza.blocked
-                and not ev.coraza.listed_block
-                and ev.coraza.total_score < 5
-            ]
+            clean_events = [ev for ev in events if ev.client_kind in ("regular", "internal")]
             warm_clean = len(clean_events)
             with self._lock:
                 self.pipeline.calibrate_benign(clean_events)
@@ -292,7 +275,7 @@ class ShadowPoller:
         start_ts = max(0.0, self.watermark_ts - self.cfg.overlap_sec)
 
         self.client.ensure_connected()
-        events, corr_stats = fetch_victorialogs_window(
+        events = fetch_victorialogs_window(
             self.client,
             start_ts=start_ts,
             end_ts=end_ts,
@@ -302,13 +285,9 @@ class ShadowPoller:
             limit=self.cfg.limit,
             public_only=self.cfg.public_only,
             access_tenants=self.cfg.access_tenants,
-            coraza_tenant=self.cfg.coraza_tenant,
             host=self.cfg.host,
             ingress_query=self.cfg.ingress_query,
             public_pod_filter=self.cfg.public_pod_filter,
-            coraza_query=self.cfg.coraza_query,
-            coraza_public_pod_filter=self.cfg.coraza_public_pod_filter,
-            coraza_pad_sec=self.cfg.coraza_pad_sec,
             geo=self.pipeline.geo,
             verbose=False,
         )
@@ -326,11 +305,6 @@ class ShadowPoller:
             self.watermark_ts = end_ts
             self._prune_seen(self.watermark_ts - max(300.0, self.cfg.overlap_sec * 4.0))
             self._save_watermark(self.watermark_ts)
-
-            attached = int(corr_stats.get("attached", 0))
-            total_coraza = int(corr_stats.get("total_coraza", 0))
-            self.coraza_attached_total += attached
-            self.coraza_unmatched_total += max(0, total_coraza - attached)
 
             self.polls_total += 1
             self.consecutive_errors = 0
@@ -357,7 +331,6 @@ class ShadowPoller:
             "events_fetched": len(events),
             "events_scored": scored,
             "findings_emitted": emitted_delta,
-            "coraza_attached": int(corr_stats.get("attached", 0)),
             "watermark_ts": self.watermark_ts,
         }
 
@@ -391,12 +364,6 @@ class ShadowPoller:
             "# HELP mtawaf_shadow_findings_emitted_total Total findings emitted above min_emit_tier",
             "# TYPE mtawaf_shadow_findings_emitted_total counter",
             f"mtawaf_shadow_findings_emitted_total {self.findings_emitted_total}",
-            "# HELP mtawaf_shadow_coraza_attached_total Coraza records correlated onto Envoy events",
-            "# TYPE mtawaf_shadow_coraza_attached_total counter",
-            f"mtawaf_shadow_coraza_attached_total {self.coraza_attached_total}",
-            "# HELP mtawaf_shadow_coraza_unmatched_total Coraza records not matched in poll windows",
-            "# TYPE mtawaf_shadow_coraza_unmatched_total counter",
-            f"mtawaf_shadow_coraza_unmatched_total {self.coraza_unmatched_total}",
             "# HELP mtawaf_shadow_regular_clients Current count of known regular (client, host) pairs",
             "# TYPE mtawaf_shadow_regular_clients gauge",
             f"mtawaf_shadow_regular_clients {len(self.regular_set)}",

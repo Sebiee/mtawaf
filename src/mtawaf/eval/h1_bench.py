@@ -22,7 +22,7 @@ from mtawaf.engines.payload_ml import OnnxBytePayloadModel, PayloadMlEngine, sho
 from mtawaf.normalizer import extract_bearer_principal, extract_hashed_session_id, extract_payload_leaves
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, DecisionTier, RequestEvent
+from mtawaf.schema import DecisionTier, RequestEvent
 
 ALERT_PLUS = {DecisionTier.ALERT, DecisionTier.STEP_UP, DecisionTier.THROTTLE, DecisionTier.BLOCK}
 HARD_ACTION = {DecisionTier.STEP_UP, DecisionTier.THROTTLE, DecisionTier.BLOCK}
@@ -1078,7 +1078,7 @@ def _ip_for_report_cred(rid: int, cred_idx: int) -> str:
     return str(ipaddress.IPv4Address(base + offset + 1))
 
 
-def _make_event(rec: dict[str, Any], coraza: CorazaSignal, step_idx: int, client_ip: str) -> RequestEvent:
+def _make_event(rec: dict[str, Any], step_idx: int, client_ip: str) -> RequestEvent:
     hdrs: dict[str, str] = {}
     ua = ""
     for pair in rec.get("headers") or []:
@@ -1111,23 +1111,7 @@ def _make_event(rec: dict[str, Any], coraza: CorazaSignal, step_idx: int, client
         headers=hdrs,
         body=body,
         raw_body=body.encode("utf-8", errors="replace"),
-        coraza=coraza,
         client_kind="other",
-    )
-
-
-def _coraza_shadow_signal(cz: dict[str, Any]) -> CorazaSignal:
-    rules = [(int(r["id"]), f"pl{r.get('paranoia', 1)}") for r in (cz.get("pl2_rules") or [])]
-    pls = [int(r.get("paranoia", 1)) for r in (cz.get("pl2_rules") or [])]
-    return CorazaSignal(
-        total_score=int(cz.get("pl2_score") or 0),
-        pl1_score=int(cz.get("pl1_score") or 0),
-        blocked=bool(cz.get("pl1_blocked")),
-        listed_block=False,
-        matched_rules=rules,
-        paranoia_levels=pls,
-        matched_vars=list(cz.get("pl2_matched_vars") or []),
-        matched_data=list(cz.get("pl2_matched_data") or []),
     )
 
 
@@ -1147,7 +1131,6 @@ def _classify_miss(
     ev: RequestEvent,
     payload_model: OnnxBytePayloadModel,
     thr: float,
-    cz: dict[str, Any],
     is_substantive: bool,
 ) -> tuple[str, dict[str, Any]]:
     hdr_keys = [str(pair[0]).lower() for pair in (rec.get("headers") or []) if len(pair) == 2]
@@ -1194,7 +1177,6 @@ def _classify_miss(
             "zone": best_inspected[1] or best_skipped[1],
             "max_score": round(max(best_inspected[0], best_skipped[0]), 4),
             "sample": best_inspected[2] or best_skipped[2] or pqb[:120],
-            "pl2_score": int(cz.get("pl2_score") or 0),
         }
 
     # Check 2.2a: Isolated minimal quote/metacharacter SQLi probe (e.g. `en'`, `1'`)
@@ -1205,7 +1187,6 @@ def _classify_miss(
                     "zone": z,
                     "max_score": round(max(best_inspected[0], best_skipped[0]), 4),
                     "sample": val[:80],
-                    "pl2_score": int(cz.get("pl2_score") or 0),
                 }
 
     if st == "crlf_smuggling":
@@ -1219,8 +1200,6 @@ def _classify_miss(
         "zone": best_inspected[1] or best_skipped[1],
         "max_score": round(max(best_inspected[0], best_skipped[0]), 4),
         "sample": best_inspected[2] or best_skipped[2],
-        "pl2_score": int(cz.get("pl2_score") or 0),
-        "pl2_rules": [r["id"] for r in (cz.get("pl2_rules") or [])][:5],
     }
 
 
@@ -1288,7 +1267,7 @@ def build_benign_control_requests(per_family: int = 60) -> list[dict[str, Any]]:
         h = tenants[i % len(tenants)]
         uid = f"550e8400-e29b-41d4-a716-{i + 1000:012d}"
 
-        # 1. REST lookups with notorious CRS PL2 ARGS_NAMES (?id=, ?cat=, ?history=)
+        # 1. REST lookups with generic parameter names (?id=, ?cat=, ?history=)
         _emit(
             "rest_id_lookup",
             "GET",
@@ -1298,7 +1277,7 @@ def build_benign_control_requests(per_family: int = 60) -> list[dict[str, Any]]:
             [["User-Agent", ua], ["Accept", "application/json"]],
         )
 
-        # 2. Same-site OAuth/logout redirects (triggers CRS PL2 931130 on benign apps)
+        # 2. Same-site OAuth/logout redirects (URL-valued parameters on benign apps)
         base_dom = ".".join(h.split(".")[-2:])
         cb_host = f"app.{base_dom}" if i % 2 == 0 else h
         _emit(
@@ -1463,7 +1442,7 @@ def build_benign_control_requests(per_family: int = 60) -> list[dict[str, Any]]:
         elif i % 3 == 1:
             _emit("static_assets_cms", "GET", h, f"/fileadmin/Report%202026%20({i + 1}).png", "", [["User-Agent", ua]])
         else:
-            _emit("static_assets_cms", "GET", h, f"/resources/css/welcome.css", f"random={i + 1}", [["User-Agent", ua]])
+            _emit("static_assets_cms", "GET", h, "/resources/css/welcome.css", f"random={i + 1}", [["User-Agent", ua]])
 
         # 10. Benign Cookies & scalar PHP serialized preferences
         php_pref = f'a:2:{{s:4:"lang";s:2:"{"de" if i % 2 == 0 else "fr"}";s:5:"theme";s:5:"light";}}'
@@ -1496,99 +1475,53 @@ def write_benign_control_jsonl(out_path: str | Path, per_family: int = 60) -> di
 
 def _evaluate_benign_control(
     benign_reqs_path: Path,
-    benign_cz_path: Path,
     model_dir: str,
     payload_model: OnnxBytePayloadModel,
 ) -> dict[str, Any]:
     reqs = [json.loads(ln) for ln in benign_reqs_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    cz_map = {
-        obj["req_id"]: obj
-        for ln in benign_cz_path.read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-        for obj in [json.loads(ln)]
-    }
-    pipe_alone = _build_pipeline(model_dir, payload_model)
-    pipe_combo = _build_pipeline(model_dir, payload_model)
+    pipe = _build_pipeline(model_dir, payload_model)
 
-    fp_pl1 = 0
-    fp_pl2 = 0
-    fp_alone_a = 0
-    fp_alone_h = 0
-    fp_combo_a = 0
-    fp_combo_h = 0
-    by_family: dict[str, dict[str, int]] = collections.defaultdict(
-        lambda: {"total": 0, "pl1": 0, "pl2": 0, "alone_a": 0, "combo_a": 0, "combo_h": 0}
-    )
+    fp_alert = 0
+    fp_hard = 0
+    by_family: dict[str, dict[str, int]] = collections.defaultdict(lambda: {"total": 0, "alert": 0, "hard": 0})
     fp_samples: list[dict[str, Any]] = []
 
     evaluated = 0
     for i, rec in enumerate(reqs):
-        cz = cz_map.get(rec["req_id"])
-        if cz is None:
-            continue
         evaluated += 1
         fam = str(rec.get("family") or "unknown")
         by_family[fam]["total"] += 1
         cip = _ip_for_report_cred(9000 + i, 0)
 
-        pl1_hit = bool(cz.get("pl1_blocked"))
-        pl2_hit = bool(cz.get("pl2_blocked_sim"))
+        ev = _make_event(rec, i, cip)
+        d = pipe.evaluate_request(ev)
 
-        ev_a = _make_event(rec, CorazaSignal(), i, cip)
-        da = pipe_alone.evaluate_request(ev_a)
-        ev_c = _make_event(rec, _coraza_shadow_signal(cz), i, cip)
-        dc = pipe_combo.evaluate_request(ev_c)
-
-        a_a = da.intended_tier in ALERT_PLUS
-        a_h = da.intended_tier in HARD_ACTION
-        c_a = dc.intended_tier in ALERT_PLUS
-        c_h = dc.intended_tier in HARD_ACTION
-
-        if pl1_hit:
-            fp_pl1 += 1
-            by_family[fam]["pl1"] += 1
-        if pl2_hit:
-            fp_pl2 += 1
-            by_family[fam]["pl2"] += 1
-        if a_a:
-            fp_alone_a += 1
-            by_family[fam]["alone_a"] += 1
-        if a_h:
-            fp_alone_h += 1
-        if c_a:
-            fp_combo_a += 1
-            by_family[fam]["combo_a"] += 1
+        if d.intended_tier in ALERT_PLUS:
+            fp_alert += 1
+            by_family[fam]["alert"] += 1
             if len(fp_samples) < 25:
                 fp_samples.append({
                     "req_id": rec["req_id"],
                     "family": fam,
                     "path": rec.get("path", ""),
-                    "tier": dc.intended_tier.value,
-                    "reasons": [r.code for r in dc.reasons],
+                    "tier": d.intended_tier.value,
+                    "reasons": [r.code for r in d.reasons],
                 })
-        if c_h:
-            fp_combo_h += 1
-            by_family[fam]["combo_h"] += 1
+        if d.intended_tier in HARD_ACTION:
+            fp_hard += 1
+            by_family[fam]["hard"] += 1
 
     def _rate(cnt: int) -> float:
         return round((cnt / evaluated) if evaluated else 0.0, 6)
 
     return {
         "total": evaluated,
-        "coraza_pl1_fp": fp_pl1,
-        "coraza_pl1_fpr": _rate(fp_pl1),
-        "coraza_pl2_sim_fp": fp_pl2,
-        "coraza_pl2_sim_fpr": _rate(fp_pl2),
-        "mtawaf_alone_alert_fp": fp_alone_a,
-        "mtawaf_alone_alert_fpr": _rate(fp_alone_a),
-        "mtawaf_alone_hard_fp": fp_alone_h,
-        "mtawaf_alone_hard_fpr": _rate(fp_alone_h),
-        "combo_alert_fp": fp_combo_a,
-        "combo_alert_fpr": _rate(fp_combo_a),
-        "combo_hard_fp": fp_combo_h,
-        "combo_hard_fpr": _rate(fp_combo_h),
+        "mtawaf_alert_fp": fp_alert,
+        "mtawaf_alert_fpr": _rate(fp_alert),
+        "mtawaf_hard_fp": fp_hard,
+        "mtawaf_hard_fpr": _rate(fp_hard),
         "by_family": dict(sorted(by_family.items())),
-        "combo_fp_samples": fp_samples,
+        "fp_samples": fp_samples,
     }
 
 
@@ -1611,11 +1544,9 @@ def run_h1_benchmark(
     *,
     payload_model_path: str | Path | None = None,
     reqs_file: str | None = None,
-    coraza_file: str | None = None,
     benign_reqs_file: str | None = None,
-    benign_coraza_file: str | None = None,
 ) -> dict[str, Any]:
-    """Run stateful multi-step blind H1 benchmark against real Coraza CRS v4 scores."""
+    """Run the stateful multi-step blind H1 benchmark against mtawaf."""
     base = Path(h1_dir)
     if reqs_file:
         rp = Path(reqs_file)
@@ -1623,19 +1554,12 @@ def run_h1_benchmark(
         rp = base / "extracted_chains.jsonl"
     else:
         rp = base / "extracted_requests.jsonl"
-    cp = Path(coraza_file) if coraza_file else (base / "coraza_scored.jsonl")
 
     reqs = [json.loads(ln) for ln in rp.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    cz_map: dict[str, dict[str, Any]] = {}
-    for ln in cp.read_text(encoding="utf-8").splitlines():
-        if ln.strip():
-            obj = json.loads(ln)
-            cz_map[obj["req_id"]] = obj
 
     by_report: dict[int, list[dict[str, Any]]] = collections.defaultdict(list)
     for rec in reqs:
-        if rec["req_id"] in cz_map:
-            by_report[int(rec["report_id"])].append(rec)
+        by_report[int(rec["report_id"])].append(rec)
 
     model_dir = str(payload_model_path) if payload_model_path else _resolve_default_payload_model()
     payload_model = OnnxBytePayloadModel(model_dir)
@@ -1648,47 +1572,35 @@ def run_h1_benchmark(
         steps = sorted(by_report[rid], key=lambda x: int(x.get("step_index", 0)))
         sub = _is_substantive_report(steps)
         wire = _is_strict_wire_report(steps)
-        pipe_alone = _build_pipeline(model_dir, payload_model)
-        pipe_combo = _build_pipeline(model_dir, payload_model)
+        pipe = _build_pipeline(model_dir, payload_model)
 
         cred_to_idx: dict[str, int] = {}
         step_rows: list[dict[str, Any]] = []
         for s_idx, rec in enumerate(steps):
-            cz = cz_map[rec["req_id"]]
             hdr_dict = {str(p[0]): str(p[1]) for p in (rec.get("headers") or []) if len(p) == 2}
             cb = _credential_bucket(hdr_dict, str(rec.get("query") or ""))
             if cb not in cred_to_idx:
                 cred_to_idx[cb] = len(cred_to_idx)
             cip = _ip_for_report_cred(rid, cred_to_idx[cb])
 
-            pl1_hit = bool(cz.get("pl1_blocked"))
-            pl2_sim = bool(cz.get("pl2_blocked_sim"))
             r_status = int(rec.get("resp_status") or 200)
             r_hdrs = {str(p[0]): str(p[1]) for p in (rec.get("resp_headers") or []) if len(p) == 2}
             r_body = str(rec.get("resp_body") or "")
 
-            ev_a = _make_event(rec, CorazaSignal(), s_idx, cip)
-            da_req = pipe_alone.evaluate_request(ev_a)
-            da_resp = pipe_alone.observe_response(ev_a, r_status, len(r_body), response_headers=r_hdrs or None)
+            ev = _make_event(rec, s_idx, cip)
+            d_req = pipe.evaluate_request(ev)
+            d_resp = pipe.observe_response(ev, r_status, len(r_body), response_headers=r_hdrs or None)
             if r_body:
-                pipe_alone.observe_response_body(ev_a, r_body, content_type=r_hdrs.get("Content-Type", ""))
+                pipe.observe_response_body(ev, r_body, content_type=r_hdrs.get("Content-Type", ""))
 
-            ev_c = _make_event(rec, _coraza_shadow_signal(cz), s_idx, cip)
-            dc_req = pipe_combo.evaluate_request(ev_c)
-            dc_resp = pipe_combo.observe_response(ev_c, r_status, len(r_body), response_headers=r_hdrs or None)
-            if r_body:
-                pipe_combo.observe_response_body(ev_c, r_body, content_type=r_hdrs.get("Content-Type", ""))
-
-            a_alert = (da_req.intended_tier in ALERT_PLUS) or (da_resp.intended_tier in ALERT_PLUS)
-            a_hard = (da_req.intended_tier in HARD_ACTION) or (da_resp.intended_tier in HARD_ACTION)
-            c_alert = (dc_req.intended_tier in ALERT_PLUS) or (dc_resp.intended_tier in ALERT_PLUS)
-            c_hard = (dc_req.intended_tier in HARD_ACTION) or (dc_resp.intended_tier in HARD_ACTION)
-            c_reasons = [r.code for r in dc_req.reasons] + [r.code for r in dc_resp.reasons]
+            alert = (d_req.intended_tier in ALERT_PLUS) or (d_resp.intended_tier in ALERT_PLUS)
+            hard = (d_req.intended_tier in HARD_ACTION) or (d_resp.intended_tier in HARD_ACTION)
+            reasons = [r.code for r in d_req.reasons] + [r.code for r in d_resp.reasons]
 
             miss_kind = None
             miss_detail: dict[str, Any] = {}
-            if not c_alert:
-                miss_kind, miss_detail = _classify_miss(rec, ev_a, payload_model, thr, cz, sub)
+            if not alert:
+                miss_kind, miss_detail = _classify_miss(rec, ev, payload_model, thr, sub)
 
             step_rows.append({
                 "req_id": rec["req_id"],
@@ -1696,24 +1608,18 @@ def run_h1_benchmark(
                 "method": rec.get("method", "GET"),
                 "host": rec.get("host", ""),
                 "path": str(rec.get("path", ""))[:120],
-                "pl1_blocked": pl1_hit,
-                "pl2_sim_block": pl2_sim,
-                "pl2_score": int(cz.get("pl2_score") or 0),
-                "alone_alert": a_alert,
-                "alone_hard": a_hard,
-                "combo_alert": c_alert,
-                "combo_hard": c_hard,
-                "combo_reasons": c_reasons,
+                "mtawaf_alert": alert,
+                "mtawaf_hard": hard,
+                "reasons": reasons,
                 "miss_kind": miss_kind,
                 "miss_detail": miss_detail,
             })
 
-        combo_alert = any(r["combo_alert"] for r in step_rows)
-        pl1_any = any(r["pl1_blocked"] for r in step_rows)
+        report_alert = any(r["mtawaf_alert"] for r in step_rows)
         miss_kind = None
         miss_detail = {}
         sample_miss = None
-        if not combo_alert:
+        if not report_alert:
             prio = {
                 "PROTOCOL_OR_SMUGGLING_GAP": 0,
                 "GATE_SKIPPED": 1,
@@ -1737,14 +1643,9 @@ def run_h1_benchmark(
             "n_steps": len(step_rows),
             "substantive_poc": sub,
             "strict_wire": wire,
-            "coraza_pl1": pl1_any,
-            "coraza_pl2_sim": any(r["pl2_sim_block"] for r in step_rows),
-            "mtawaf_alone_alert": any(r["alone_alert"] for r in step_rows),
-            "mtawaf_alone_hard": any(r["alone_hard"] for r in step_rows),
-            "combo_alert": combo_alert,
-            "combo_hard": any(r["combo_hard"] for r in step_rows),
-            "new_over_pl1": (not pl1_any) and combo_alert,
-            "new_reasons": sorted({rc for r in step_rows for rc in r["combo_reasons"] if rc != "CORAZA_PL1_BLOCK"}),
+            "mtawaf_alert": report_alert,
+            "mtawaf_hard": any(r["mtawaf_hard"] for r in step_rows),
+            "reasons": sorted({rc for r in step_rows for rc in r["reasons"]}),
             "miss_kind": miss_kind,
             "miss_detail": miss_detail,
             "sample_path": sample_miss["path"] if sample_miss else step_rows[0]["path"],
@@ -1753,16 +1654,10 @@ def run_h1_benchmark(
     elapsed = time.perf_counter() - t0
 
     def _agg(rids: list[int]) -> dict[str, int]:
-        n = len(rids)
         return {
-            "total": n,
-            "coraza_pl1": sum(1 for r in rids if report_results[r]["coraza_pl1"]),
-            "coraza_pl2_sim": sum(1 for r in rids if report_results[r]["coraza_pl2_sim"]),
-            "mtawaf_alone_alert": sum(1 for r in rids if report_results[r]["mtawaf_alone_alert"]),
-            "mtawaf_alone_hard": sum(1 for r in rids if report_results[r]["mtawaf_alone_hard"]),
-            "combo_alert": sum(1 for r in rids if report_results[r]["combo_alert"]),
-            "combo_hard": sum(1 for r in rids if report_results[r]["combo_hard"]),
-            "new_over_pl1": sum(1 for r in rids if report_results[r]["new_over_pl1"]),
+            "total": len(rids),
+            "mtawaf_alert": sum(1 for r in rids if report_results[r]["mtawaf_alert"]),
+            "mtawaf_hard": sum(1 for r in rids if report_results[r]["mtawaf_hard"]),
         }
 
     all_rids = sorted(report_results.keys())
@@ -1779,41 +1674,32 @@ def run_h1_benchmark(
     miss_counts_sub = collections.Counter(
         report_results[r]["miss_kind"]
         for r in sub_rids
-        if not report_results[r]["combo_alert"] and report_results[r]["miss_kind"]
+        if not report_results[r]["mtawaf_alert"] and report_results[r]["miss_kind"]
     )
     miss_counts_all = collections.Counter(
         report_results[r]["miss_kind"]
         for r in all_rids
-        if not report_results[r]["combo_alert"] and report_results[r]["miss_kind"]
+        if not report_results[r]["mtawaf_alert"] and report_results[r]["miss_kind"]
     )
 
-    new_catches = [report_results[r] for r in all_rids if report_results[r]["new_over_pl1"]]
-    sub_misses = [report_results[r] for r in sub_rids if not report_results[r]["combo_alert"]]
+    sub_misses = [report_results[r] for r in sub_rids if not report_results[r]["mtawaf_alert"]]
 
     b_reqs_p = Path(benign_reqs_file) if benign_reqs_file else (base / "benign_control.jsonl")
-    b_cz_p = Path(benign_coraza_file) if benign_coraza_file else (base / "benign_control_coraza.jsonl")
     benign_control: dict[str, Any] | None = None
-    net_vs_pl2_sub: dict[str, dict[str, float]] | None = None
-    net_vs_pl2_wire: dict[str, dict[str, float]] | None = None
-    if b_reqs_p.exists() and b_cz_p.exists():
-        benign_control = _evaluate_benign_control(b_reqs_p, b_cz_p, model_dir, payload_model)
-        sub_agg = _agg(sub_rids)
-        wire_agg = _agg(wire_rids)
+    net_sub: dict[str, dict[str, float]] | None = None
+    net_wire: dict[str, dict[str, float]] | None = None
+    if b_reqs_p.exists():
+        benign_control = _evaluate_benign_control(b_reqs_p, model_dir, payload_model)
         bn = benign_control["total"]
-        net_vs_pl2_sub = {
-            "coraza_pl1": _net_metrics(sub_agg["coraza_pl1"], sub_agg["total"], benign_control["coraza_pl1_fp"], bn),
-            "coraza_pl2_sim": _net_metrics(sub_agg["coraza_pl2_sim"], sub_agg["total"], benign_control["coraza_pl2_sim_fp"], bn),
-            "mtawaf_alone_alert": _net_metrics(sub_agg["mtawaf_alone_alert"], sub_agg["total"], benign_control["mtawaf_alone_alert_fp"], bn),
-            "combo_alert": _net_metrics(sub_agg["combo_alert"], sub_agg["total"], benign_control["combo_alert_fp"], bn),
-            "combo_hard": _net_metrics(sub_agg["combo_hard"], sub_agg["total"], benign_control["combo_hard_fp"], bn),
-        }
-        net_vs_pl2_wire = {
-            "coraza_pl1": _net_metrics(wire_agg["coraza_pl1"], wire_agg["total"], benign_control["coraza_pl1_fp"], bn),
-            "coraza_pl2_sim": _net_metrics(wire_agg["coraza_pl2_sim"], wire_agg["total"], benign_control["coraza_pl2_sim_fp"], bn),
-            "mtawaf_alone_alert": _net_metrics(wire_agg["mtawaf_alone_alert"], wire_agg["total"], benign_control["mtawaf_alone_alert_fp"], bn),
-            "combo_alert": _net_metrics(wire_agg["combo_alert"], wire_agg["total"], benign_control["combo_alert_fp"], bn),
-            "combo_hard": _net_metrics(wire_agg["combo_hard"], wire_agg["total"], benign_control["combo_hard_fp"], bn),
-        }
+
+        def _net(agg: dict[str, int]) -> dict[str, dict[str, float]]:
+            return {
+                key: _net_metrics(agg[key], agg["total"], benign_control[f"{key}_fp"], bn)
+                for key in ("mtawaf_alert", "mtawaf_hard")
+            }
+
+        net_sub = _net(_agg(sub_rids))
+        net_wire = _net(_agg(wire_rids))
 
     return {
         "model_dir": model_dir,
@@ -1831,13 +1717,11 @@ def run_h1_benchmark(
             "strict_wire": _agg(wire_rids),
         },
         "benign_control": benign_control,
-        "net_metrics_substantive": net_vs_pl2_sub,
-        "net_metrics_strict_wire": net_vs_pl2_wire,
+        "net_metrics_substantive": net_sub,
+        "net_metrics_strict_wire": net_wire,
         "by_stratum_substantive": by_stratum_sub,
         "miss_kinds_substantive": dict(miss_counts_sub),
         "miss_kinds_all": dict(miss_counts_all),
-        "new_catches_count": len(new_catches),
-        "new_catches": new_catches,
         "substantive_misses": sub_misses,
         "reports": [report_results[r] for r in all_rids],
     }
@@ -1848,66 +1732,50 @@ def format_h1_benchmark_report(rep: dict[str, Any]) -> str:
         return f"{a / b * 100:5.1f}%" if b else "  n/a "
 
     lines = [
-        f"=== mtawaf HackerOne Blind Benchmark ({rep['total_reports']} reports, {rep['total_steps'] if 'total_steps' in rep else rep['total_requests']} steps, {rep['multi_step_reports']} multi-step) ===",
+        f"=== mtawaf HackerOne Blind Benchmark ({rep['total_reports']} reports, {rep['total_requests']} steps, {rep['multi_step_reports']} multi-step) ===",
         f"Model: {rep['model_dir']} (alert={rep['payload_alert_threshold']}, block={rep['payload_block_threshold']}) | elapsed={rep['elapsed_sec']:.2f}s",
         "",
-        f"{'Denominator':18s} {'Tot':>4s} {'PL1':>12s} {'PL2*':>12s} {'ML Alone':>12s} {'Combo(A+)':>12s} {'Combo(H)':>12s} {'+New':>5s}",
+        f"{'Denominator':18s} {'Tot':>4s} {'Alert+':>12s} {'Hard':>12s}",
     ]
     for label in ("all_extracted", "excl_idor", "substantive_poc", "strict_wire"):
         d = rep["denominators"][label]
         t = d["total"]
         lines.append(
             f"{label:18s} {t:4d} "
-            f"{d['coraza_pl1']:3d} ({_pct(d['coraza_pl1'], t)}) "
-            f"{d['coraza_pl2_sim']:3d} ({_pct(d['coraza_pl2_sim'], t)}) "
-            f"{d['mtawaf_alone_alert']:3d} ({_pct(d['mtawaf_alone_alert'], t)}) "
-            f"{d['combo_alert']:3d} ({_pct(d['combo_alert'], t)}) "
-            f"{d['combo_hard']:3d} ({_pct(d['combo_hard'], t)}) "
-            f"{d['new_over_pl1']:5d}"
+            f"{d['mtawaf_alert']:3d} ({_pct(d['mtawaf_alert'], t)}) "
+            f"{d['mtawaf_hard']:3d} ({_pct(d['mtawaf_hard'], t)})"
         )
 
     lines.append("\nBy Stratum (Substantive PoCs):")
-    lines.append(f"{'Stratum':16s} {'Tot':>4s} {'PL1':>4s} {'PL2*':>5s} {'Alone':>6s} {'Combo':>6s} {'Hard':>5s} {'+New':>5s}")
+    lines.append(f"{'Stratum':16s} {'Tot':>4s} {'Alert+':>7s} {'Hard':>5s}")
     for st, d in rep["by_stratum_substantive"].items():
-        lines.append(
-            f"{st:16s} {d['total']:4d} {d['coraza_pl1']:4d} {d['coraza_pl2_sim']:5d} "
-            f"{d['mtawaf_alone_alert']:6d} {d['combo_alert']:6d} {d['combo_hard']:5d} {d['new_over_pl1']:5d}"
-        )
+        lines.append(f"{st:16s} {d['total']:4d} {d['mtawaf_alert']:7d} {d['mtawaf_hard']:5d}")
 
     lines.append("\nMiss Kinds (Substantive PoCs, excl. IDOR):")
     for mk, c in sorted(rep["miss_kinds_substantive"].items(), key=lambda kv: -kv[1]):
         lines.append(f"  {mk:30s}: {c}")
-    lines.append(f"\nNew catches beyond Coraza PL1: {rep['new_catches_count']}")
 
     bc = rep.get("benign_control")
     if bc:
         bn = bc["total"]
         lines.append(f"\n=== Paired Benign Control Set ({bn} hard-benign HTTP requests) ===")
         lines.append(
-            f"  Coraza PL1     : {bc['coraza_pl1_fp']:3d}/{bn} ({bc['coraza_pl1_fpr']*100:5.2f}% FPR)\n"
-            f"  Coraza PL2*    : {bc['coraza_pl2_sim_fp']:3d}/{bn} ({bc['coraza_pl2_sim_fpr']*100:5.2f}% FPR)\n"
-            f"  mtawaf Alone   : {bc['mtawaf_alone_alert_fp']:3d}/{bn} ({bc['mtawaf_alone_alert_fpr']*100:5.2f}% FPR)\n"
-            f"  Combo (A+)     : {bc['combo_alert_fp']:3d}/{bn} ({bc['combo_alert_fpr']*100:5.2f}% FPR)\n"
-            f"  Combo (Hard)   : {bc['combo_hard_fp']:3d}/{bn} ({bc['combo_hard_fpr']*100:5.2f}% FPR)"
+            f"  mtawaf Alert+  : {bc['mtawaf_alert_fp']:3d}/{bn} ({bc['mtawaf_alert_fpr']*100:5.2f}% FPR)\n"
+            f"  mtawaf Hard    : {bc['mtawaf_hard_fp']:3d}/{bn} ({bc['mtawaf_hard_fpr']*100:5.2f}% FPR)"
         )
-        nm_sub = rep.get("net_metrics_substantive") or {}
-        if nm_sub:
-            lines.append("\nHead-to-Head (Substantive PoCs vs Benign Control):")
-            lines.append(f"  {'System':20s} {'TPR':>7s} {'FPR':>7s} {'J(TPR-FPR)':>11s} {'Prec':>7s} {'F1':>7s}")
-            for key in ("coraza_pl1", "coraza_pl2_sim", "mtawaf_alone_alert", "combo_alert", "combo_hard"):
-                m = nm_sub[key]
+        for title, key in (
+            ("Substantive PoCs vs Benign Control", "net_metrics_substantive"),
+            ("Strict Wire PoCs vs Benign Control", "net_metrics_strict_wire"),
+        ):
+            nm = rep.get(key) or {}
+            if not nm:
+                continue
+            lines.append(f"\nNet Metrics ({title}):")
+            lines.append(f"  {'Tier':20s} {'TPR':>7s} {'FPR':>7s} {'J(TPR-FPR)':>11s} {'Prec':>7s} {'F1':>7s}")
+            for tier in ("mtawaf_alert", "mtawaf_hard"):
+                m = nm[tier]
                 lines.append(
-                    f"  {key:20s} {m['tpr']*100:6.1f}% {m['fpr']*100:6.2f}% {m['informedness']*100:+10.1f}% "
-                    f"{m['precision']*100:6.1f}% {m['f1']*100:6.1f}%"
-                )
-        nm_wire = rep.get("net_metrics_strict_wire") or {}
-        if nm_wire:
-            lines.append("\nHead-to-Head (Strict Wire PoCs vs Benign Control):")
-            lines.append(f"  {'System':20s} {'TPR':>7s} {'FPR':>7s} {'J(TPR-FPR)':>11s} {'Prec':>7s} {'F1':>7s}")
-            for key in ("coraza_pl1", "coraza_pl2_sim", "mtawaf_alone_alert", "combo_alert", "combo_hard"):
-                m = nm_wire[key]
-                lines.append(
-                    f"  {key:20s} {m['tpr']*100:6.1f}% {m['fpr']*100:6.2f}% {m['informedness']*100:+10.1f}% "
+                    f"  {tier:20s} {m['tpr']*100:6.1f}% {m['fpr']*100:6.2f}% {m['informedness']*100:+10.1f}% "
                     f"{m['precision']*100:6.1f}% {m['f1']*100:6.1f}%"
                 )
     return "\n".join(lines)

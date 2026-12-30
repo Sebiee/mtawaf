@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import json
-
 from mtawaf.backtest import HistoricalBacktestGate, TrafficPredicate
 from mtawaf.engines.capability import CapabilityTracker
 from mtawaf.engines.cohort import CohortCampaignEngine
-from mtawaf.engines.crs_abuse import CrsDisambiguator, _can_arbitrate_pl1_syntax_fp, _is_synthetic_coraza_key_artifact
 from mtawaf.engines.payload_ml import OnnxBytePayloadModel, should_inspect_leaf
 from mtawaf.engines.payload_verifiers import verify_graphql_safety, verify_markup_safety, verify_ssrf_target
 from mtawaf.engines.protocol import ProtocolEnvelopeEngine
@@ -16,7 +13,7 @@ from mtawaf.ext_proc_proto import get_ext_proc_types
 from mtawaf.normalizer import extract_graphql_string_args, normalize_route
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, GeoInfo, RequestEvent
+from mtawaf.schema import GeoInfo, RequestEvent
 
 
 def test_ext_proc_mode_override_on_static_assets_only() -> None:
@@ -55,9 +52,9 @@ def test_full_body_128kb_windowing_and_homogeneous_padding_skip() -> None:
     assert any(payload in w for _, w in wins), "Exploit at offset 45,000 must be captured in candidate windows"
 
 
-def test_native_dmz_static_guards_without_coraza() -> None:
+def test_native_dmz_static_guards() -> None:
     eng = ProtocolEnvelopeEngine({"enabled": True, "static_guards": True})
-    pipe = MtawafPipeline(PolicyConfig(embedded_coraza={"enabled": False}))
+    pipe = MtawafPipeline(PolicyConfig())
 
     for path, ua in [
         ("/etc/passwd", "Mozilla/5.0"),
@@ -188,151 +185,6 @@ def test_cohort_payment_decline_surge_and_ip_prefix_fallback() -> None:
     assert gate.min_history_for_block == 30
 
 
-def test_rule_id_agnostic_crs_arbitration() -> None:
-    ev_json = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.40",
-        method="POST",
-        host="api.example.org",
-        path="/api/v1/config",
-        body=json.dumps({"services": [{"name": "api", "retries": 3}]}),
-        coraza=CorazaSignal(
-            total_score=10,
-            pl1_score=5,
-            blocked=True,
-            matched_rules=[(932235, "pl1"), (942430, "pl2")],
-            paranoia_levels=[1, 2],
-            matched_vars=["ARGS_NAMES:json.services.0.retries", "ARGS_NAMES:json.services.0.name"],
-            evaluated=True,
-        ),
-    )
-    assert _is_synthetic_coraza_key_artifact(ev_json) is True
-    assert _can_arbitrate_pl1_syntax_fp(ev_json, 0.001, True, 0) is True
-
-    # Lone uncorroborated PL1 syntax rule (even outside hardcoded list) cleared when Engine 3 < 0.015
-    ev_lone = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.41",
-        method="POST",
-        host="api.example.org",
-        path="/api/v1/note",
-        body="hello world this is a regular comment",
-        coraza=CorazaSignal(
-            total_score=5,
-            pl1_score=5,
-            blocked=True,
-            matched_rules=[(942150, "pl1")],
-            paranoia_levels=[1],
-            matched_vars=["ARGS:body"],
-            evaluated=True,
-        ),
-    )
-    assert _can_arbitrate_pl1_syntax_fp(ev_lone, 0.002, True, 0) is True
-    assert _can_arbitrate_pl1_syntax_fp(ev_lone, 0.05, True, 0) is False
-    dis = CrsDisambiguator()
-    sc, _ = dis.score(ev_lone, payload_ml_score=0.002, payload_ml_inspected=True)
-    assert sc <= 0.25
-
-    # Multi-rule syntax-only PL1 (score=15) cleared when Engine 3 < 0.004 & zero confirm_attack verifiers
-    ev_multi = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.42",
-        method="POST",
-        host="api.example.org",
-        path="/api/v1/config",
-        body=json.dumps({"rules": [{"field": "status", "op": "eq", "value": "active"}]}),
-        coraza=CorazaSignal(
-            total_score=15,
-            pl1_score=15,
-            blocked=True,
-            matched_rules=[(942100, "pl1"), (941100, "pl1"), (932100, "pl1")],
-            paranoia_levels=[1, 1, 1],
-            matched_vars=["ARGS:body"],
-            evaluated=True,
-        ),
-    )
-    assert _can_arbitrate_pl1_syntax_fp(ev_multi, 0.001, True, 0) is True
-    assert _can_arbitrate_pl1_syntax_fp(ev_multi, 0.01, True, 0) is False
-
-
-def test_coraza_json_dotkey_lfi_mirage_and_strict_lone_932130() -> None:
-    # Nested JSON {"metadata": {"labels": {"env": "prod"}}} flattened by Coraza creates a fake ".env" key
-    ev_mirage = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.43",
-        method="POST",
-        host="api.example.org",
-        path="/cms/posts",
-        body=json.dumps({"metadata": {"labels": {"env": "prod"}, "notes": "a -- b"}}),
-        coraza=CorazaSignal(
-            total_score=10,
-            pl1_score=5,
-            blocked=True,
-            matched_rules=[(930120, "pl1"), (942440, "pl2")],
-            paranoia_levels=[1, 2],
-            matched_vars=["ARGS_NAMES:json.metadata.labels.env", "ARGS:json.metadata.notes"],
-            evaluated=True,
-        ),
-    )
-    assert _can_arbitrate_pl1_syntax_fp(ev_mirage, 0.0008, True, 0) is True
-
-    # Real ".env" or traversal in JSON AST must NEVER be arbitrated
-    for bad_body in [
-        json.dumps({"metadata": {"labels": {"env": "prod"}}, "file": ".env"}),
-        json.dumps({"metadata": {"labels": {"env": "prod"}}, "path": "../../etc/passwd"}),
-    ]:
-        ev_real = RequestEvent(
-            ts=1.0,
-            client_ip="203.0.113.43",
-            method="POST",
-            host="api.example.org",
-            path="/cms/posts",
-            body=bad_body,
-            coraza=ev_mirage.coraza,
-        )
-        assert _can_arbitrate_pl1_syntax_fp(ev_real, 0.0008, True, 0) is False
-
-    # Lone 932130 (pl1_score=5, payload_ml_score=0.0018) arbitrated; paired PL1 or higher ML score stays blocked
-    ev_932130_ok = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.44",
-        method="POST",
-        host="api.example.org",
-        path="/cms/posts",
-        body=json.dumps({"log": "ValueError: invalid literal for int() with base 10"}),
-        coraza=CorazaSignal(
-            total_score=10,
-            pl1_score=5,
-            blocked=True,
-            matched_rules=[(932130, "pl1"), (932200, "pl2")],
-            paranoia_levels=[1, 2],
-            matched_vars=["ARGS:json.log"],
-            evaluated=True,
-        ),
-    )
-    assert _can_arbitrate_pl1_syntax_fp(ev_932130_ok, 0.0018, True, 0) is True
-    assert _can_arbitrate_pl1_syntax_fp(ev_932130_ok, 0.0075, True, 0) is False
-
-    ev_932130_pair = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.44",
-        method="POST",
-        host="api.example.org",
-        path="/cms/posts",
-        body=json.dumps({"log": "test"}),
-        coraza=CorazaSignal(
-            total_score=10,
-            pl1_score=10,
-            blocked=True,
-            matched_rules=[(932130, "pl1"), (932380, "pl1")],
-            paranoia_levels=[1, 1],
-            matched_vars=["ARGS:json.log"],
-            evaluated=True,
-        ),
-    )
-    assert _can_arbitrate_pl1_syntax_fp(ev_932130_pair, 0.0018, True, 0) is False
-
-
 def test_sustained_auth_failure_spray_escalates_to_block() -> None:
     coh = CohortCampaignEngine({"enabled": True, "min_auth_fail_events": 12, "min_auth_fail_ips": 4})
     # Below 16 fails: stays step_up
@@ -403,7 +255,7 @@ def test_sustained_auth_failure_spray_escalates_to_block() -> None:
 
 
 def test_request_phase_blocks_do_not_poison_shared_ja4_webhook_cohort() -> None:
-    pipe = MtawafPipeline(PolicyConfig(shadow_mode=False, embedded_coraza={"enabled": False}))
+    pipe = MtawafPipeline(PolicyConfig(shadow_mode=False))
     try:
         shared_ja4 = "t13d0912h1_shared_http_lib"
         for i in range(12):
@@ -437,88 +289,6 @@ def test_request_phase_blocks_do_not_poison_shared_ja4_webhook_cohort() -> None:
         assert d_clean.intended_tier.value == "allow"
     finally:
         pipe.close()
-
-
-def test_pl2_931130_oauth2_and_markdown_prose_arbitration() -> None:
-    from mtawaf.engines.crs_abuse import _is_high_signal_pl2_tp, _is_notorious_pl2_fp
-
-    ev_oauth = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.50",
-        method="GET",
-        host="app.example.org",
-        path="/search",
-        query="redirect_uri=https://idp.partner.example/cb?next=https://app.example.org/done",
-        coraza=CorazaSignal(
-            total_score=5,
-            pl1_score=0,
-            blocked=False,
-            matched_rules=[(931130, "pl2")],
-            paranoia_levels=[2],
-            matched_data=["https://idp.partner.example/cb?next=https://app.example.org/done"],
-            evaluated=True,
-        ),
-    )
-    assert _is_high_signal_pl2_tp(ev_oauth, 0.0, payload_ml_score=0.0014, payload_ml_inspected=True) == 0.0
-    assert _is_notorious_pl2_fp(ev_oauth, 0.0014, True, 0) is True
-
-    # Real IP-based RFI/SSRF with 931130 must still trigger high-signal TP
-    ev_ip = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.51",
-        method="GET",
-        host="app.example.org",
-        path="/fetch",
-        query="url=http://198.51.100.5/shell.php",
-        coraza=CorazaSignal(
-            total_score=5,
-            pl1_score=0,
-            blocked=False,
-            matched_rules=[(931130, "pl2")],
-            paranoia_levels=[2],
-            matched_data=["http://198.51.100.5/shell.php"],
-            evaluated=True,
-        ),
-    )
-    assert _is_high_signal_pl2_tp(ev_ip, 0.0, payload_ml_score=0.0014, payload_ml_inspected=True) == 0.72
-
-    # Fenced Markdown doc with https:// link triggering PL2 931130 + PL1 syntax rules
-    ev_md = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.52",
-        method="POST",
-        host="app.example.org",
-        path="/cms/posts",
-        body=json.dumps({"content": "Docs: https://docs.example.net/guide\n```sql\nSELECT * FROM items;\n```\n"}),
-        coraza=CorazaSignal(
-            total_score=20,
-            pl1_score=15,
-            blocked=True,
-            matched_rules=[(931130, "pl2"), (932235, "pl1"), (942120, "pl1"), (942430, "pl2")],
-            paranoia_levels=[2, 1, 1, 2],
-            evaluated=True,
-        ),
-    )
-    assert _can_arbitrate_pl1_syntax_fp(ev_md, 0.0104, True, 0) is True
-
-    # PL2-only prose cleared decisively by Engine 3 (< 0.01) even without triple backticks
-    ev_pl2_prose = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.53",
-        method="POST",
-        host="app.example.org",
-        path="/cms/posts",
-        body=json.dumps({"content": "Meeting notes:\nLocation: Austin\nStatus: approved"}),
-        coraza=CorazaSignal(
-            total_score=15,
-            pl1_score=0,
-            blocked=False,
-            matched_rules=[(932200, "pl2"), (942440, "pl2"), (942510, "pl2")],
-            paranoia_levels=[2, 2, 2],
-            evaluated=True,
-        ),
-    )
-    assert _is_notorious_pl2_fp(ev_pl2_prose, 0.0019, True, 0) is True
 
 
 def test_generic_ssrf_xxe_multipart_json_crlf_and_header_cve_verifiers() -> None:
@@ -582,7 +352,7 @@ def test_generic_ssrf_xxe_multipart_json_crlf_and_header_cve_verifiers() -> None
 
     # Protocol header CVE guards
     eng = ProtocolEnvelopeEngine({"enabled": True, "static_guards": True})
-    hm = MtawafPipeline(PolicyConfig(embedded_coraza={"enabled": False})).ueba_engine.store.get_host_model("app.example.org")
+    hm = MtawafPipeline(PolicyConfig()).ueba_engine.store.get_host_model("app.example.org")
     for hdrs, expected_code in [
         ({"Connection": "close, X-Forwarded-For"}, "PROTOCOL_HOP_BY_HOP_ABUSE"),
         ({"X-Middleware-Subrequest": "middleware:middleware:middleware"}, "PROTOCOL_AUTH_BYPASS_HEADER"),

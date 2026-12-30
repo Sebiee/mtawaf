@@ -6,13 +6,12 @@ import random
 from collections import defaultdict
 from typing import Any
 
-from mtawaf.engines.crs_abuse import RouteBaselineStore
 from mtawaf.engines.payload_ml import OnnxBytePayloadModel, PayloadMlEngine
 from mtawaf.geo import StaticGeoResolver
 from mtawaf.normalizer import extract_hashed_session_id
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, DecisionTier, GeoInfo, RequestEvent
+from mtawaf.schema import DecisionTier, GeoInfo, RequestEvent
 from mtawaf.training.train_gbdt import train_local_models
 
 _DETECTED_TIERS = {DecisionTier.ALERT, DecisionTier.STEP_UP, DecisionTier.THROTTLE, DecisionTier.BLOCK}
@@ -83,7 +82,6 @@ def _node_graphql_stack(rng: random.Random) -> tuple[StaticGeoResolver, list[Req
             method="POST", path="/api/v1/comments",
             body="```sql\nSELECT id FROM orders WHERE status = 'shipped';\n```",
             session_id=sid, tls_ja4=ja4_ok, status=200,
-            coraza=CorazaSignal(total_score=5, matched_rules=[(942100, "ARGS:body")], paranoia_levels=[2], tags=["attack-sqli"]),
             label="benign",
         )
         (train if i < 5 else test).append(ev)
@@ -101,7 +99,7 @@ def _node_graphql_stack(rng: random.Random) -> tuple[StaticGeoResolver, list[Req
             RequestEvent(
                 ts=t0 + 9100.0 + i, client_ip="203.0.113.50", client_kind="other", host=host,
                 method="GET", path="/api/v1/search", query="q=1' UNION SELECT 1,2,3--",
-                status=406, coraza=CorazaSignal(total_score=10, blocked=True, matched_rules=[(942100, "ARGS:q")], paranoia_levels=[1]),
+                status=406,
                 label="attack", attack_type="sqli_pl1_blocked",
             )
         )
@@ -116,7 +114,6 @@ def _node_graphql_stack(rng: random.Random) -> tuple[StaticGeoResolver, list[Req
             RequestEvent(
                 ts=t0 + 9200.0 + i, client_ip="203.0.113.50", client_kind="other", host=host,
                 method="POST", path=p, body=b, status=200,
-                coraza=CorazaSignal(total_score=4, matched_rules=[(rid, "REQUEST_BODY")], paranoia_levels=[2], tags=["attack-injection-php"]),
                 label="attack", attack_type="nosql_ssrf_pl2_bypass",
             )
         )
@@ -177,7 +174,6 @@ def _python_fastapi_stack(rng: random.Random) -> tuple[StaticGeoResolver, list[R
             method="POST", path="/docs/webhooks",
             body="Example webhook tutorial: never run curl or SELECT * FROM users without prepared statements.",
             actor_id=actor, tls_ja4=ja4_ok, status=200,
-            coraza=CorazaSignal(total_score=5, matched_rules=[(932100, "ARGS:body")], paranoia_levels=[2], tags=["attack-rce"]),
             label="benign",
         )
         (train if i < 5 else test).append(ev)
@@ -194,7 +190,7 @@ def _python_fastapi_stack(rng: random.Random) -> tuple[StaticGeoResolver, list[R
             RequestEvent(
                 ts=t0 + 9100.0 + i, client_ip="203.0.113.50", client_kind="other", host=host,
                 method="GET", path="/v2/search", query="q=1' OR 1=1--",
-                status=406, coraza=CorazaSignal(total_score=10, blocked=True, matched_rules=[(942100, "ARGS:q")], paranoia_levels=[1]),
+                status=406,
                 label="attack", attack_type="sqli_pl1_blocked",
             )
         )
@@ -209,7 +205,6 @@ def _python_fastapi_stack(rng: random.Random) -> tuple[StaticGeoResolver, list[R
             RequestEvent(
                 ts=t0 + 9200.0 + i, client_ip="203.0.113.50", client_kind="other", host=host,
                 method="GET", path=p, query=q, status=200,
-                coraza=CorazaSignal(total_score=4, matched_rules=[(rid, "ARGS:q")], paranoia_levels=[2], tags=["attack-rce"]),
                 label="attack", attack_type="ssti_cmdi_pl2_bypass",
             )
         )
@@ -283,7 +278,6 @@ def _php_wordpress_stack(rng: random.Random) -> tuple[StaticGeoResolver, list[Re
             method="POST", path="/wp-json/wc/v3/reviews",
             body="<b>Great boots!</b> 1=1 fit for winter hiking in Denver.",
             session_id=sid, tls_ja4=ja4_ok, status=200,
-            coraza=CorazaSignal(total_score=5, matched_rules=[(941130, "ARGS:body")], paranoia_levels=[2], tags=["attack-xss"]),
             label="benign",
         )
         (train if i < 5 else test).append(ev)
@@ -300,7 +294,7 @@ def _php_wordpress_stack(rng: random.Random) -> tuple[StaticGeoResolver, list[Re
             RequestEvent(
                 ts=t0 + 9100.0 + i, client_ip="203.0.113.50", client_kind="other", host=host,
                 method="GET", path="/shop", query="cat=1' UNION SELECT user_login,user_pass FROM wp_users--",
-                status=406, coraza=CorazaSignal(total_score=10, blocked=True, matched_rules=[(942100, "ARGS:cat")], paranoia_levels=[1]),
+                status=406,
                 label="attack", attack_type="sqli_pl1_blocked",
             )
         )
@@ -315,7 +309,6 @@ def _php_wordpress_stack(rng: random.Random) -> tuple[StaticGeoResolver, list[Re
             RequestEvent(
                 ts=t0 + 9200.0 + i, client_ip="203.0.113.50", client_kind="other", host=host,
                 method="POST" if b else "GET", path=p, query=q, body=b, status=200,
-                coraza=CorazaSignal(total_score=4, matched_rules=[(rid, "ARGS:payload")], paranoia_levels=[2], tags=["attack-lfi"]),
                 label="attack", attack_type="php_xxe_pl2_bypass",
             )
         )
@@ -352,11 +345,7 @@ def _eval_one_stack(
     test_events: list[RequestEvent],
     payload_model_path: str | None,
 ) -> dict[str, Any]:
-    rb = RouteBaselineStore()
-    for ev in train_events:
-        if ev.label == "benign":
-            rb.observe_benign(ev)
-    crs_disambig, local_payload = train_local_models(train_events, rb)
+    local_payload = train_local_models(train_events)
 
     cfg = PolicyConfig()
     if payload_model_path:
@@ -365,38 +354,30 @@ def _eval_one_stack(
     else:
         payload_eng = PayloadMlEngine(cfg.payload_ml, model=local_payload)
 
-    pipe = MtawafPipeline(cfg, geo=geo, crs_disambiguator=crs_disambig, payload_engine=payload_eng)
+    pipe = MtawafPipeline(cfg, geo=geo, payload_engine=payload_eng)
     pipe.calibrate_benign([e for e in train_events if e.label == "benign"])
 
-    by_cat: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "pl1": 0, "pl2": 0, "mt": 0})
+    by_cat: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "mt": 0})
     lats: list[float] = []
-    ben_tot = ben_pl1 = ben_pl2 = ben_blk = ben_alrt = 0
-    atk_tot = atk_pl1 = atk_pl2 = atk_mt = 0
+    ben_tot = ben_blk = ben_alrt = 0
+    atk_tot = atk_mt = 0
 
     for ev in test_events:
         dec = pipe.process_event(ev)
         lats.append(dec.latency_ms)
-        pl1 = ev.coraza.blocked or ev.coraza.listed_block
-        pl2 = ev.coraza.total_score >= 3 or pl1
         mt_det = dec.intended_tier in _DETECTED_TIERS
         mt_blk = dec.intended_tier in _BLOCKING_TIERS
         cat = ev.attack_type or "benign"
         st = by_cat[cat]
         st["total"] += 1
-        st["pl1"] += int(pl1)
-        st["pl2"] += int(pl2)
         st["mt"] += int(mt_det)
 
         if ev.label == "benign":
             ben_tot += 1
-            ben_pl1 += int(pl1)
-            ben_pl2 += int(pl2)
             ben_blk += int(mt_blk)
             ben_alrt += int(mt_det)
         else:
             atk_tot += 1
-            atk_pl1 += int(pl1)
-            atk_pl2 += int(pl2)
             atk_mt += int(mt_det)
 
     atk_cats = [k for k in by_cat if k != "benign" and not k.startswith("hard_neg")]
@@ -405,14 +386,9 @@ def _eval_one_stack(
         "stack": name,
         "events": len(test_events),
         "scenarios_total": len(atk_cats),
-        "pl1_scenarios": sum(1 for k in atk_cats if by_cat[k]["pl1"] > 0),
         "mtawaf_scenarios": sum(1 for k in atk_cats if by_cat[k]["mt"] > 0),
         "missed_scenarios": [k for k in atk_cats if by_cat[k]["mt"] == 0],
-        "pl1_tpr": atk_pl1 / max(1, atk_tot),
-        "pl2_tpr": atk_pl2 / max(1, atk_tot),
         "mtawaf_tpr": atk_mt / max(1, atk_tot),
-        "pl1_fpr": ben_pl1 / max(1, ben_tot),
-        "pl2_fpr": ben_pl2 / max(1, ben_tot),
         "mtawaf_block_fpr": ben_blk / max(1, ben_tot),
         "mtawaf_alert_fpr": ben_alrt / max(1, ben_tot),
         "p50_ms": lats[len(lats) // 2],
@@ -434,17 +410,14 @@ def run_multi_stack_benchmark(seed: int = 42, payload_model_path: str | None = N
 def format_multi_stack_report(rep: dict[str, Any]) -> str:
     lines = [
         f"\n=== mtawaf Blind Multi-Stack Benchmark (Engine 3: {rep['payload_model']}) ===",
-        f"  {'Stack':30s} {'PL1 Scen':>9s} {'mtawaf Scen':>11s} {'PL1 TPR':>8s} {'mtawaf TPR':>10s} {'PL2 FPR':>8s} {'mtawaf BlkFPR':>13s} {'p99':>7s}",
-        f"  {'-'*30} {'-'*9} {'-'*11} {'-'*8} {'-'*10} {'-'*8} {'-'*13} {'-'*7}",
+        f"  {'Stack':30s} {'mtawaf Scen':>11s} {'mtawaf TPR':>10s} {'mtawaf BlkFPR':>13s} {'p99':>7s}",
+        f"  {'-'*30} {'-'*11} {'-'*10} {'-'*13} {'-'*7}",
     ]
     for s in rep["stacks"]:
         lines.append(
             f"  {s['stack']:30s} "
-            f"{s['pl1_scenarios']}/{s['scenarios_total']:>7d} "
             f"{s['mtawaf_scenarios']}/{s['scenarios_total']:>9d} "
-            f"{s['pl1_tpr']*100:7.1f}% "
             f"{s['mtawaf_tpr']*100:9.1f}% "
-            f"{s['pl2_fpr']*100:7.2f}% "
             f"{s['mtawaf_block_fpr']*100:12.2f}% "
             f"{s['p99_ms']:5.2f}ms"
         )

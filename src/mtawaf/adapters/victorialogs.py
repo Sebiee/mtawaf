@@ -1,4 +1,4 @@
-"""Read-only VictoriaLogs LogsQL adapter for Envoy Gateway + Coraza WASM logs."""
+"""Read-only VictoriaLogs LogsQL adapter for Envoy Gateway access logs."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import urllib.parse
 import urllib.request
 from typing import Iterable, Iterator
 
-from mtawaf.adapters.coraza import CorazaCorrelator, group_coraza_lines
 from mtawaf.adapters.envoy_jsonl import parse_envoy_record
 from mtawaf.geo import GeoResolver
 from mtawaf.schema import RequestEvent
@@ -284,24 +283,18 @@ def fetch_victorialogs_window(
     limit: int | None = 0,
     public_only: bool = False,
     access_tenants: Iterable[int] = (0, 1),
-    coraza_tenant: int = 0,
     host: str | None = None,
     ingress_query: str = "gateway.ingress:=true",
     public_pod_filter: str = "gateway.pod:public*",
-    coraza_query: str = 'k8s.namespace.name:=gateway k8s.container.name:=envoy "Coraza:"',
-    coraza_public_pod_filter: str = "k8s.pod.name:public*",
-    coraza_pad_sec: float = 3.0,
     geo: GeoResolver | None = None,
     verbose: bool = False,
-) -> tuple[list[RequestEvent], dict[str, object]]:
-    """Fetch and correlate Envoy + Coraza events for an explicit [start_ts, end_ts] window."""
+) -> list[RequestEvent]:
+    """Fetch Envoy access events for an explicit [start_ts, end_ts] window."""
     nets = internal_nets if internal_nets is not None else [ipaddress.ip_network(c, strict=False) for c in internal_cidrs]
     fast_classify = _make_fast_classifier(nets, regular_set, ip_internal_cache=ip_internal_cache)
     access_win = f"_time:[{format_vl_ts(start_ts)}, {format_vl_ts(end_ts)}]"
-    coraza_win = f"_time:[{format_vl_ts(max(0.0, start_ts - coraza_pad_sec))}, {format_vl_ts(end_ts + coraza_pad_sec)}]"
     host_filter = f' server.address:="{host.lower()}"' if host else ""
     pod_filter = f" {public_pod_filter}" if public_only and public_pod_filter else ""
-    coraza_pod_filter = f" {coraza_public_pod_filter}" if public_only and coraza_public_pod_filter else ""
     limit_clause = f" | limit {int(limit)}" if limit and limit > 0 else ""
 
     events: list[RequestEvent] = []
@@ -319,24 +312,13 @@ def fetch_victorialogs_window(
             ev.client_kind = fast_classify(ev.client_ip, ev.host)
             events.append(ev)
 
-    coraza_q = f"{coraza_win} {coraza_query}{coraza_pod_filter} | fields _time, k8s.pod.name, _msg{limit_clause}"
-    coraza_lines = [
-        (r.get("_time", 0.0), r.get("k8s.pod.name", ""), r.get("_msg", ""))
-        for r in client.query_stream(coraza_tenant, coraza_q)
-    ]
-    grouped = group_coraza_lines(coraza_lines)
-    corr_stats = CorazaCorrelator(grouped).attach_with_stats(events)
     if verbose:
-        _log(
-            f"Window [{format_vl_ts(start_ts)}, {format_vl_ts(end_ts)}]: {len(events)} events, "
-            f"{corr_stats['attached']}/{corr_stats['total_coraza']} Coraza attached",
-            True,
-        )
+        _log(f"Window [{format_vl_ts(start_ts)}, {format_vl_ts(end_ts)}]: {len(events)} events", True)
     events.sort(key=lambda e: e.ts)
-    return events, corr_stats
+    return events
 
 
-def fetch_victorialogs_events_with_stats(
+def fetch_victorialogs_events(
     client: VictoriaLogsClient,
     *,
     hours: int | None = None,
@@ -344,22 +326,18 @@ def fetch_victorialogs_events_with_stats(
     limit: int | None = 50000,
     public_only: bool = False,
     access_tenants: Iterable[int] = (0, 1),
-    coraza_tenant: int = 0,
     host: str | None = None,
     internal_cidrs: Iterable[str] = (),
     regular_min_ok: int = 5,
     ingress_query: str = "gateway.ingress:=true",
     public_pod_filter: str = "gateway.pod:public*",
-    coraza_query: str = 'k8s.namespace.name:=gateway k8s.container.name:=envoy "Coraza:"',
-    coraza_public_pod_filter: str = "k8s.pod.name:public*",
     geo: GeoResolver | None = None,
     verbose: bool = True,
-) -> tuple[list[RequestEvent], dict[str, object]]:
-    """Fetch Envoy access logs + Coraza WASM logs from VictoriaLogs and correlate them."""
+) -> list[RequestEvent]:
+    """Fetch Envoy access logs from VictoriaLogs."""
     window = f"_time:{hours}h" if hours is not None else f"_time:{days or 7}d"
     host_filter = f' server.address:="{host.lower()}"' if host else ""
     pod_filter = f" {public_pod_filter}" if public_only and public_pod_filter else ""
-    coraza_pod_filter = f" {coraza_public_pod_filter}" if public_only and coraza_public_pod_filter else ""
     limit_clause = f" | limit {int(limit)}" if limit and limit > 0 else ""
     internal_nets = [ipaddress.ip_network(c, strict=False) for c in internal_cidrs]
 
@@ -398,62 +376,5 @@ def fetch_victorialogs_events_with_stats(
                 _log(f"  streamed {t_cnt} Envoy access events from tenant={tenant}...", verbose)
         _log(f"Finished streaming {t_cnt} Envoy access events from tenant={tenant}", verbose)
 
-    _log(f"Querying Coraza WAF logs (tenant={coraza_tenant}, window={window})...", verbose)
-    coraza_q = (
-        f"{window} {coraza_query}{coraza_pod_filter} "
-        f"| fields _time, k8s.pod.name, _msg{limit_clause}"
-    )
-    coraza_lines = [
-        (r.get("_time", 0.0), r.get("k8s.pod.name", ""), r.get("_msg", ""))
-        for r in client.query_stream(coraza_tenant, coraza_q)
-    ]
-    grouped = group_coraza_lines(coraza_lines)
-    corr_stats = CorazaCorrelator(grouped).attach_with_stats(events)
-    _log(
-        f"Correlated {corr_stats['attached']}/{corr_stats['total_coraza']} Coraza records onto {len(events)} Envoy events "
-        f"(no_ip={corr_stats['unmatched_no_ip']}, no_path={corr_stats['unmatched_no_path']}, dt_or_host={corr_stats['unmatched_dt_or_host']})",
-        verbose,
-    )
-
     events.sort(key=lambda e: e.ts)
-    return events, corr_stats
-
-
-def fetch_victorialogs_events(
-    client: VictoriaLogsClient,
-    *,
-    hours: int | None = None,
-    days: int | None = None,
-    limit: int | None = 50000,
-    public_only: bool = False,
-    access_tenants: Iterable[int] = (0, 1),
-    coraza_tenant: int = 0,
-    host: str | None = None,
-    internal_cidrs: Iterable[str] = (),
-    regular_min_ok: int = 5,
-    ingress_query: str = "gateway.ingress:=true",
-    public_pod_filter: str = "gateway.pod:public*",
-    coraza_query: str = 'k8s.namespace.name:=gateway k8s.container.name:=envoy "Coraza:"',
-    coraza_public_pod_filter: str = "k8s.pod.name:public*",
-    geo: GeoResolver | None = None,
-    verbose: bool = True,
-) -> list[RequestEvent]:
-    events, _ = fetch_victorialogs_events_with_stats(
-        client,
-        hours=hours,
-        days=days,
-        limit=limit,
-        public_only=public_only,
-        access_tenants=access_tenants,
-        coraza_tenant=coraza_tenant,
-        host=host,
-        internal_cidrs=internal_cidrs,
-        regular_min_ok=regular_min_ok,
-        ingress_query=ingress_query,
-        public_pod_filter=public_pod_filter,
-        coraza_query=coraza_query,
-        coraza_public_pod_filter=coraza_public_pod_filter,
-        geo=geo,
-        verbose=verbose,
-    )
     return events

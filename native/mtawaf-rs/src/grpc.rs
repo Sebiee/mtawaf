@@ -1,5 +1,5 @@
 use crate::backtest::dry_run_policy_change;
-use crate::coraza::strip_large_binary_multipart;
+use crate::body_limits::strip_large_binary_multipart;
 use crate::http_server::run_http_server;
 use crate::normalizer::{decode_http_body, is_static_asset};
 use crate::pipeline::{current_unix_ts, MtawafPipeline};
@@ -10,7 +10,7 @@ use crate::proto::{
     decode_processing_request, encode_empty_response, encode_headers_response, encode_health_check_response,
     encode_immediate_response, grpc_frame, ProcessingRequest, ProcessingRequestKind,
 };
-use crate::schema::{ClientKind, CorazaSignal, Decision, DecisionTier, RequestEvent};
+use crate::schema::{ClientKind, Decision, DecisionTier, RequestEvent};
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes, BytesMut};
 use crossbeam_channel::{bounded, Sender};
@@ -18,8 +18,7 @@ use h2::server;
 use http::{HeaderValue, Request, Response, StatusCode};
 use parking_lot::Mutex;
 use serde::Deserialize;
-use serde_json::{Map, Value};
-use std::collections::HashMap;
+use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::net::SocketAddr;
@@ -87,14 +86,6 @@ enum FindingMsg {
 }
 
 const MAX_GRPC_MSG_LEN: usize = 16 * 1024 * 1024;
-const CORAZA_INTERNAL_HEADERS: &[&str] = &[
-    "x-coraza-score",
-    "x-coraza-rules",
-    "x-coraza-tags",
-    "x-coraza-pl",
-    "x-coraza-blocked",
-    "x-coraza-matched-data",
-];
 
 #[derive(Clone, Debug)]
 pub struct ExtProcConfig {
@@ -105,8 +96,6 @@ pub struct ExtProcConfig {
     pub max_body_bytes: usize,
     pub inspect_response_body: bool,
     pub max_response_body_bytes: usize,
-    pub trust_coraza_headers: bool,
-    pub strip_coraza_headers: bool,
     pub inject_risk_headers: bool,
     pub step_up_redirect_url: Option<String>,
     pub min_emit_tier: String,
@@ -136,8 +125,6 @@ impl Default for ExtProcConfig {
             max_body_bytes: 16_384,
             inspect_response_body: false,
             max_response_body_bytes: 16_384,
-            trust_coraza_headers: true,
-            strip_coraza_headers: true,
             inject_risk_headers: true,
             step_up_redirect_url: None,
             min_emit_tier: "alert".into(),
@@ -169,8 +156,6 @@ struct ExtProcConfigSerde {
     max_body_bytes: usize,
     inspect_response_body: bool,
     max_response_body_bytes: usize,
-    trust_coraza_headers: bool,
-    strip_coraza_headers: bool,
     inject_risk_headers: bool,
     step_up_redirect_url: Option<String>,
     min_emit_tier: String,
@@ -198,8 +183,6 @@ impl Default for ExtProcConfigSerde {
             max_body_bytes: d.max_body_bytes,
             inspect_response_body: d.inspect_response_body,
             max_response_body_bytes: d.max_response_body_bytes,
-            trust_coraza_headers: d.trust_coraza_headers,
-            strip_coraza_headers: d.strip_coraza_headers,
             inject_risk_headers: d.inject_risk_headers,
             step_up_redirect_url: d.step_up_redirect_url,
             min_emit_tier: d.min_emit_tier,
@@ -236,8 +219,6 @@ impl ExtProcConfig {
             max_body_bytes: s.max_body_bytes,
             inspect_response_body: s.inspect_response_body,
             max_response_body_bytes: s.max_response_body_bytes,
-            trust_coraza_headers: s.trust_coraza_headers,
-            strip_coraza_headers: s.strip_coraza_headers,
             inject_risk_headers: s.inject_risk_headers,
             step_up_redirect_url: s.step_up_redirect_url.filter(|v| !v.is_empty()),
             min_emit_tier,
@@ -309,100 +290,6 @@ fn extract_trace_id(headers: &[(String, String)]) -> String {
     String::new()
 }
 
-fn parse_int_csv(val: &str) -> Vec<i32> {
-    val.split(',')
-        .filter_map(|p| p.trim().parse::<i32>().ok())
-        .collect()
-}
-
-fn parse_coraza_from_ext_proc(
-    headers: &[(String, String)],
-    filter_metadata: &HashMap<String, Map<String, Value>>,
-    trust_headers: bool,
-) -> CorazaSignal {
-    let hdr = |k: &str| headers.iter().find(|(hk, _)| hk == k).map(|(_, v)| v.as_str()).unwrap_or("");
-    let mut sig = CorazaSignal::default();
-    if trust_headers {
-        if let Ok(sc) = hdr("x-coraza-score").trim().parse::<i32>() {
-            sig.total_score = sig.total_score.max(sc);
-        }
-        let blk = hdr("x-coraza-blocked").trim().to_ascii_lowercase();
-        if matches!(blk.as_str(), "1" | "true" | "yes") {
-            sig.blocked = true;
-        }
-        let raw_rules = hdr("x-coraza-rules").trim();
-        if !raw_rules.is_empty() {
-            for rid in parse_int_csv(raw_rules) {
-                if (900000..910000).contains(&rid) || rid >= 949000 || rid == 10100 {
-                    continue;
-                }
-                sig.matched_rules.push((rid as i64, format!("crs-{rid}")));
-                if (10001..10100).contains(&rid) {
-                    sig.listed_block = true;
-                    sig.blocked = true;
-                } else if (10110..10200).contains(&rid) {
-                    sig.blocked = true;
-                }
-            }
-        }
-        let raw_pl = hdr("x-coraza-pl").trim();
-        if !raw_pl.is_empty() {
-            sig.paranoia_levels.extend(parse_int_csv(raw_pl));
-        }
-        let raw_tags = hdr("x-coraza-tags").trim();
-        if !raw_tags.is_empty() {
-            sig.tags.extend(raw_tags.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
-        }
-        let raw_data = hdr("x-coraza-matched-data").trim();
-        if !raw_data.is_empty() {
-            sig.matched_data.push(raw_data.to_string());
-        }
-    }
-    for ns in ["io.builtonenvoy.waf", "coraza", "mtawaf.coraza"] {
-        let Some(md) = filter_metadata.get(ns) else {
-            continue;
-        };
-        if let Some(sc) = md.get("score").and_then(Value::as_f64) {
-            sig.total_score = sig.total_score.max(sc as i32);
-        }
-        if md.get("blocked").and_then(Value::as_bool).unwrap_or(false)
-            || md.get("block_phase").map_or(false, |v| !v.is_null() && v.as_bool() != Some(false))
-        {
-            sig.blocked = true;
-        }
-        if let Some(br) = md.get("block_rule") {
-            let rid = br
-                .as_i64()
-                .or_else(|| br.as_str().and_then(|s| s.parse::<i64>().ok()));
-            if let Some(r) = rid {
-                let ri = r;
-                if !sig.matched_rules.iter().any(|&(x, _)| x == ri) {
-                    sig.matched_rules.push((ri, format!("crs-{ri}")));
-                }
-            }
-        }
-        if let Some(arr) = md.get("rules").and_then(Value::as_array) {
-            for item in arr {
-                let rid = item
-                    .as_i64()
-                    .or_else(|| item.as_str().and_then(|s| s.parse::<i64>().ok()));
-                if let Some(r) = rid {
-                    let ri = r;
-                    if !sig.matched_rules.iter().any(|&(x, _)| x == ri) {
-                        sig.matched_rules.push((ri, format!("crs-{ri}")));
-                    }
-                }
-            }
-        }
-    }
-    sig.evaluated = (trust_headers && headers.iter().any(|(k, _)| k == "x-coraza-score"))
-        || sig.total_score > 0
-        || !sig.matched_rules.is_empty()
-        || sig.blocked
-        || sig.listed_block;
-    sig
-}
-
 fn strip_port_ipv4(ip: &str) -> &str {
     if ip.contains('.') {
         if let Some((host, port)) = ip.rsplit_once(':') {
@@ -414,7 +301,7 @@ fn strip_port_ipv4(ip: &str) -> &str {
     ip
 }
 
-fn event_from_headers(headers: Vec<(String, String)>, src_ip_raw: &str, coraza: CorazaSignal) -> RequestEvent {
+fn event_from_headers(headers: Vec<(String, String)>, src_ip_raw: &str) -> RequestEvent {
     let hdr = |k: &str| {
         headers
             .iter()
@@ -473,7 +360,6 @@ fn event_from_headers(headers: Vec<(String, String)>, src_ip_raw: &str, coraza: 
         request_id: req_id,
         trace_id,
         headers,
-        coraza,
         status: 200,
         client_kind: ClientKind::Other,
         ..RequestEvent::default()
@@ -492,7 +378,6 @@ pub struct ExtProcService {
     blocked_total: AtomicU64,
     throttled_total: AtomicU64,
     step_up_total: AtomicU64,
-    coraza_inline_total: AtomicU64,
     findings_emitted_total: AtomicU64,
     findings_dropped_total: AtomicU64,
     errors_total: AtomicU64,
@@ -594,7 +479,6 @@ impl ExtProcService {
             blocked_total: AtomicU64::new(0),
             throttled_total: AtomicU64::new(0),
             step_up_total: AtomicU64::new(0),
-            coraza_inline_total: AtomicU64::new(0),
             findings_emitted_total: AtomicU64::new(0),
             findings_dropped_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
@@ -635,9 +519,6 @@ mtawaf_ext_proc_throttled_total {}\n\
 # HELP mtawaf_ext_proc_step_up_total Requests marked with X-Risk-Action: step_up_mfa\n\
 # TYPE mtawaf_ext_proc_step_up_total counter\n\
 mtawaf_ext_proc_step_up_total {}\n\
-# HELP mtawaf_ext_proc_coraza_inline_total Requests carrying inline Coraza signals\n\
-# TYPE mtawaf_ext_proc_coraza_inline_total counter\n\
-mtawaf_ext_proc_coraza_inline_total {}\n\
 # HELP mtawaf_ext_proc_findings_emitted_total Findings emitted above min_emit_tier\n\
 # TYPE mtawaf_ext_proc_findings_emitted_total counter\n\
 mtawaf_ext_proc_findings_emitted_total {}\n\
@@ -671,7 +552,6 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
             self.blocked_total.load(Ordering::Relaxed),
             self.throttled_total.load(Ordering::Relaxed),
             self.step_up_total.load(Ordering::Relaxed),
-            self.coraza_inline_total.load(Ordering::Relaxed),
             self.findings_emitted_total.load(Ordering::Relaxed),
             self.findings_dropped_total.load(Ordering::Relaxed),
             self.response_only_total.load(Ordering::Relaxed),
@@ -765,8 +645,6 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
             next_cfg.max_response_body_bytes = new_ep.max_response_body_bytes;
             next_cfg.min_emit_tier = new_ep.min_emit_tier;
             next_cfg.output_format = new_ep.output_format;
-            next_cfg.trust_coraza_headers = new_ep.trust_coraza_headers;
-            next_cfg.strip_coraza_headers = new_ep.strip_coraza_headers;
             next_cfg.inject_risk_headers = new_ep.inject_risk_headers;
             next_cfg.config_reload_interval_sec = new_ep.config_reload_interval_sec;
             next_cfg.reload_dry_run_mode = new_ep.reload_dry_run_mode;
@@ -802,12 +680,7 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
     }
 
     fn remove_headers_list(&self) -> Vec<&'static str> {
-        let strip = self.cfg.load().strip_coraza_headers;
-        let mut rem = vec!["x-risk-action", "x-tls-ja4"];
-        if strip {
-            rem.extend_from_slice(CORAZA_INTERNAL_HEADERS);
-        }
-        rem
+        vec!["x-risk-action", "x-tls-ja4"]
     }
 
     fn build_request_action(
@@ -833,14 +706,10 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
             let has_code = |c: &str| dec.reasons.iter().any(|r| r.code.as_ref() == c);
             let (status_code, msg) = if has_code("PROTOCOL_BODY_LIMIT_EXCEEDED") {
                 (413, "Payload Too Large")
-            } else if has_code("PROTOCOL_MALFORMED_BODY") {
-                (400, "Malformed Request Body")
             } else if has_code("STATIC_DISALLOWED_METHOD") {
                 (405, "Method Not Allowed")
             } else if has_code("STATIC_UNSUPPORTED_ENCODING") {
                 (415, "Unsupported Media Type")
-            } else if event.map_or(false, |e| e.coraza.listed_block) {
-                (406, "Not Acceptable")
             } else if block_code == 406 {
                 (406, "Not Acceptable")
             } else {
@@ -1025,12 +894,7 @@ fn handle_stream_msg(service: &ExtProcService, st: &mut StreamState, req: Proces
                 })
                 .unwrap_or("0.0.0.0")
                 .to_string();
-            let trust = service.cfg.load().trust_coraza_headers;
-            let coraza = parse_coraza_from_ext_proc(&hh.headers, &req.filter_metadata, trust);
-            if coraza.total_score > 0 || !coraza.matched_rules.is_empty() || coraza.blocked {
-                service.coraza_inline_total.fetch_add(1, Ordering::Relaxed);
-            }
-            let mut ev = event_from_headers(hh.headers, &src_ip, coraza);
+            let mut ev = event_from_headers(hh.headers, &src_ip);
             let has_body = !hh.end_of_stream && matches!(ev.method.as_str(), "POST" | "PUT" | "PATCH");
             if !has_body {
                 let t0 = Instant::now();
@@ -1059,10 +923,11 @@ fn handle_stream_msg(service: &ExtProcService, st: &mut StreamState, req: Proces
             if let Some(ref mut ev) = st.event {
                 if !st.req_evaluated {
                     let max_body = service.cfg.load().max_body_bytes;
-                    let emb_opt = service.pipeline.embedded_coraza.load_full();
-                    let (emb_on, buf_cap) = match emb_opt.as_deref() {
-                        Some(emb) if emb.is_enabled() => (true, emb.stream_buffer_limit_bytes(ev, max_body)),
-                        _ => (false, max_body),
+                    let limits = service.pipeline.body_limits.load();
+                    let (limits_on, buf_cap) = if limits.is_active() {
+                        (true, limits.stream_buffer_limit_bytes(ev, max_body))
+                    } else {
+                        (false, max_body)
                     };
                     if !rb.body.is_empty() {
                         st.total_raw_body_len += rb.body.len();
@@ -1071,7 +936,7 @@ fn handle_stream_msg(service: &ExtProcService, st: &mut StreamState, req: Proces
                             st.body_chunks.extend_from_slice(&rb.body[..take]);
                         }
                     }
-                    let ready = rb.end_of_stream || (!emb_on && st.body_chunks.len() >= max_body);
+                    let ready = rb.end_of_stream || (!limits_on && st.body_chunks.len() >= max_body);
                     if ready {
                         let raw_all = std::mem::take(&mut st.body_chunks);
                         let ct_hdr = ev.header_ci("content-type").unwrap_or("").to_string();
@@ -1174,14 +1039,7 @@ fn handle_stream_msg(service: &ExtProcService, st: &mut StreamState, req: Proces
                                     ("user-agent".into(), attrs.get("request.useragent").and_then(Value::as_str).unwrap_or("").into()),
                                     ("x-request-id".into(), attrs.get("request.id").and_then(Value::as_str).unwrap_or("").into()),
                                 ];
-                                let mut blocked_ev = event_from_headers(
-                                    hdrs,
-                                    src_ip,
-                                    CorazaSignal {
-                                        blocked: true,
-                                        ..CorazaSignal::default()
-                                    },
-                                );
+                                let mut blocked_ev = event_from_headers(hdrs, src_ip);
                                 service.pipeline.observe_upstream_block(&mut blocked_ev, status_code);
                             }
                         }

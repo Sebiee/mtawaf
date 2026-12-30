@@ -3,7 +3,7 @@
 
 use crate::normalizer::normalize_route;
 use crate::policy::{apply_exceptions, combine_decision, parse_yaml_section, reason_capability_key, CapabilityMode, PolicyConfig};
-use crate::schema::{ClientKind, CorazaSignal, DecisionTier, Reason, RequestEvent};
+use crate::schema::{ClientKind, DecisionTier, Reason, RequestEvent};
 use indexmap::IndexMap;
 use ipnet::IpNet;
 use parking_lot::Mutex;
@@ -81,8 +81,6 @@ pub struct TrafficSummary {
     pub client_kind: ClientKind,
     pub status: i32,
     #[serde(default)]
-    pub coraza_rules: Vec<i64>,
-    #[serde(default)]
     pub header_names: Vec<String>,
     #[serde(default)]
     pub ip_prefix: String,
@@ -109,9 +107,6 @@ impl TrafficSummary {
             .collect();
         hdrs.sort();
         hdrs.dedup();
-        let mut rids: Vec<i64> = event.coraza.matched_rules.iter().map(|(r, _)| *r).collect();
-        rids.sort_unstable();
-        rids.dedup();
         Self {
             ts: event.ts,
             host: event.host.to_ascii_lowercase(),
@@ -129,7 +124,6 @@ impl TrafficSummary {
             ua_family: ua_family_token(&event.user_agent),
             client_kind: event.client_kind,
             status: event.status,
-            coraza_rules: rids,
             header_names: hdrs,
             ip_prefix: ip_prefix_token(&event.client_ip),
             is_benign,
@@ -159,8 +153,6 @@ pub struct TrafficPredicate {
     pub ua_family: Option<String>,
     #[serde(default)]
     pub header_name: Option<String>,
-    #[serde(default)]
-    pub coraza_rule_id: Option<i64>,
     #[serde(default)]
     pub ip_prefix: Option<String>,
     #[serde(default = "default_true")]
@@ -228,11 +220,6 @@ impl TrafficPredicate {
         if let Some(ref hn) = self.header_name {
             let hl = hn.to_ascii_lowercase();
             if !rec.header_names.iter().any(|x| x == &hl) {
-                return false;
-            }
-        }
-        if let Some(cr) = self.coraza_rule_id {
-            if !rec.coraza_rules.contains(&cr) {
                 return false;
             }
         }
@@ -305,11 +292,6 @@ impl TrafficPredicate {
                 return false;
             }
         }
-        if let Some(cr) = self.coraza_rule_id {
-            if !event.coraza.matched_rules.iter().any(|(r, _)| *r == cr) {
-                return false;
-            }
-        }
         if let Some(ref ip_p) = self.ip_prefix {
             if &ip_prefix_token(&event.client_ip) != ip_p {
                 return false;
@@ -326,7 +308,6 @@ impl TrafficPredicate {
             || self.is_vpn_or_dc.is_some()
             || self.ua_family.is_some()
             || self.header_name.is_some()
-            || self.coraza_rule_id.is_some()
             || self.ip_prefix.is_some()
     }
 
@@ -361,9 +342,6 @@ impl TrafficPredicate {
         }
         if let Some(ref v) = self.header_name {
             parts.push(format!("hdr={}", v.to_ascii_lowercase()));
-        }
-        if let Some(v) = self.coraza_rule_id {
-            parts.push(format!("crs={v}"));
         }
         if let Some(ref v) = self.ip_prefix {
             parts.push(format!("ippfx={v}"));
@@ -615,10 +593,6 @@ pub struct DecisionSnapshot {
     pub client_kind: ClientKind,
     pub actor_id: Option<String>,
     pub prev_route: String,
-    pub coraza_total_score: i32,
-    pub coraza_blocked: bool,
-    pub coraza_listed_block: bool,
-    pub crs_score: f64,
     pub burst_score: f64,
     pub ueba_score: f64,
     pub payload_score: f64,
@@ -647,12 +621,6 @@ impl DecisionSnapshot {
             method: self.method.clone(),
             path: self.path.clone(),
             route_template: self.route_template.clone(),
-            coraza: CorazaSignal {
-                total_score: self.coraza_total_score,
-                blocked: self.coraza_blocked,
-                listed_block: self.coraza_listed_block,
-                ..Default::default()
-            },
             ..Default::default()
         }
     }
@@ -712,7 +680,6 @@ fn eval_snap(cfg: &PolicyConfig, snap: &DecisionSnapshot, ev: &RequestEvent) -> 
     let (mut enf, intended, risk) = combine_decision(
         &eff,
         ev,
-        snap.crs_score,
         snap.burst_score,
         snap.ueba_score,
         snap.payload_score,
@@ -732,7 +699,6 @@ fn eval_snap(cfg: &PolicyConfig, snap: &DecisionSnapshot, ev: &RequestEvent) -> 
             &eff,
             ev,
             &snap.prev_route,
-            snap.crs_score,
             snap.burst_score,
             snap.ueba_score,
             snap.payload_score,

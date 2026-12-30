@@ -180,7 +180,6 @@ def test_ocsf_picks_highest_scoring_reason_and_exposes_request_id():
         intended_tier=DecisionTier.BLOCK,
         risk_score=0.95,
         shadow_mode=True,
-        crs_score=0.0,
         burst_score=0.0,
         ueba_score=0.25,
         payload_score=0.95,

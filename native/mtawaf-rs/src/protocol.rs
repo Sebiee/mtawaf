@@ -387,7 +387,6 @@ impl ProtocolEnvelopeEngine {
         event: &RequestEvent,
         host_model: &HostModel,
         payload_score: f64,
-        crs_score: f64,
         decompressed_ok: bool,
     ) -> (f64, f64, Vec<Reason>, bool) {
         if !self.enabled {
@@ -404,7 +403,7 @@ impl ProtocolEnvelopeEngine {
             "/".to_string()
         };
 
-        if self.static_guards && !event.coraza.listed_block {
+        if self.static_guards {
             let method_up = if event.method.is_empty() {
                 "GET".to_string()
             } else {
@@ -1032,7 +1031,6 @@ impl ProtocolEnvelopeEngine {
             env_ev.insert("route_surprisal_bits".into(), Value::from(round_n(r_surp, 2)));
             env_ev.insert("sensitive_route".into(), Value::Bool(is_sensitive));
             env_ev.insert("payload_score".into(), Value::from(round_n(payload_score, 4)));
-            env_ev.insert("crs_score".into(), Value::from(round_n(crs_score, 4)));
 
             if event.status >= 500 && host_model.baseline_5xx_rate() < 0.10 {
                 let sc = (0.56 + 0.08 * devs.len() as f64 + if rare_origin { 0.08 } else { 0.0 }).min(0.76);
@@ -1046,14 +1044,14 @@ impl ProtocolEnvelopeEngine {
                     "",
                     env_ev,
                 ));
-            } else if payload_score >= 0.25 || crs_score >= 0.25 {
+            } else if payload_score >= 0.25 {
                 let sc = (0.42 + 0.10 * devs.len() as f64).min(0.65);
                 soft_score = soft_score.max(sc);
                 reasons.push(Reason::new(
                     "protocol",
                     "HTTP_ENVELOPE_EXPLOIT_BOOST",
                     sc,
-                    format!("Envelope deviation ({dev_summary}) corroborated payload/CRS signal"),
+                    format!("Envelope deviation ({dev_summary}) corroborated payload signal"),
                     "",
                     env_ev,
                 ));

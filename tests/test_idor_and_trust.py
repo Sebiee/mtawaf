@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from mtawaf.engines.crs_abuse import BurstAbuseTracker, RouteBaselineStore
+from mtawaf.engines.burst_abuse import BurstAbuseTracker, RouteBaselineStore
 from mtawaf.engines.ueba import UebaEngine, UebaStore
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig

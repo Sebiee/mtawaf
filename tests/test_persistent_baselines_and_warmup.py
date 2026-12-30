@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from mtawaf.engines.crs_abuse import RouteBaselineStore
+from mtawaf.engines.burst_abuse import RouteBaselineStore
 from mtawaf.engines.payload_ml import PayloadMlEngine
 from mtawaf.engines.protocol import ProtocolEnvelopeEngine
 from mtawaf.engines.ueba import HostModel, UebaStore
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, GeoInfo, RequestEvent
+from mtawaf.schema import GeoInfo, RequestEvent
 
 
 def test_persistent_host_route_and_transition_baselines_survive_restart(tmp_path: Path) -> None:
@@ -33,7 +33,6 @@ def test_persistent_host_route_and_transition_baselines_survive_restart(tmp_path
             headers={"Content-Type": "application/json", "X-App-Client": "web"},
             client_kind="regular",
             geo=ch,
-            coraza=CorazaSignal(total_score=5, matched_rules=[(920180, "proto")], paranoia_levels=[1]) if i < 5 else CorazaSignal(),
         )
         p1.process_event(ev)
 
@@ -52,7 +51,7 @@ def test_persistent_host_route_and_transition_baselines_survive_restart(tmp_path
         assert p2.ueba_engine.store.global_transition_prob("app.example.org", "/home", "/api/v1/items") < 0.05
         assert p2.route_baselines.max_expected_ids("app.example.org", "/api/v1/items/{id}") == 42
         rb = p2.route_baselines.get("app.example.org", "/home")
-        assert rb is not None and rb.rule_counts.get(920180, 0) >= 1
+        assert rb is not None and rb.n_events >= 1
     finally:
         p2.close()
 
@@ -127,13 +126,12 @@ def test_attach_route_baselines_merges_without_wiping_bundle_stats(tmp_path: Pat
             method="POST",
             host="api.example.org",
             path="/orders/1",
-            coraza=CorazaSignal(total_score=5, matched_rules=[(920420, "ct")], paranoia_levels=[1]),
         )
     )
     store1.flush(commit=True)
     store1.close()
 
-    # Pre-populated bundle store with higher count on another rule
+    # Pre-populated bundle store with its own stats on the same route
     rb2 = RouteBaselineStore()
     rb2.observe_actor_route_ids("api.example.org", "/orders/{id}", 10)
     rb2.observe_benign(
@@ -143,7 +141,6 @@ def test_attach_route_baselines_merges_without_wiping_bundle_stats(tmp_path: Pat
             method="POST",
             host="api.example.org",
             path="/orders/2",
-            coraza=CorazaSignal(total_score=5, matched_rules=[(941130, "xss")], paranoia_levels=[1]),
         )
     )
     store2 = UebaStore(db_path)
@@ -154,5 +151,4 @@ def test_attach_route_baselines_merges_without_wiping_bundle_stats(tmp_path: Pat
     assert rb2.max_expected_ids("api.example.org", "/orders/{id}") == 35
     st = rb2.get("api.example.org", "/orders/{id}")
     assert st is not None
-    assert st.rule_counts.get(920420, 0) == 1
-    assert st.rule_counts.get(941130, 0) == 1
+    assert st.n_events == 1

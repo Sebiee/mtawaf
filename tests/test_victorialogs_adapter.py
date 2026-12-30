@@ -56,16 +56,6 @@ def test_fetch_victorialogs_events_builds_narrow_streaming_queries():
                     "http.response.status_code": 200,
                     "request_id": "r-2",
                 }
-            else:
-                yield {
-                    "_time": "2026-12-24T12:00:05Z",
-                    "k8s.pod.name": "public-1",
-                    "_msg": (
-                        '[wasm] wasm log coraza: [client "203.0.113.77"] Coraza: Warning. SQLi '
-                        '[id "942100"] [msg "SQL Injection"] [tag "paranoia-level/1"] '
-                        '[uri "/search?q=1"] [unique_id "r-2"]'
-                    ),
-                }
 
     events = fetch_victorialogs_events(
         FakeClient(),  # type: ignore[arg-type]
@@ -73,7 +63,6 @@ def test_fetch_victorialogs_events_builds_narrow_streaming_queries():
         limit=1000,
         public_only=True,
         access_tenants=[1],
-        coraza_tenant=0,
         internal_cidrs=["10.0.0.0/8"],
         verbose=False,
     )
@@ -81,7 +70,6 @@ def test_fetch_victorialogs_events_builds_narrow_streaming_queries():
     assert len(events) == 2
     assert events[0].client_kind == "regular"
     assert events[1].client_kind == "other"
-    assert events[1].coraza.total_score == 5
 
     access_q = next(q for _, q in queries_seen if "| fields _time, client.address" in q)
     assert "_time:2h" in access_q
@@ -95,13 +83,10 @@ def test_fetch_victorialogs_events_builds_narrow_streaming_queries():
         FakeClient(),  # type: ignore[arg-type]
         hours=1,
         access_tenants=[0],
-        coraza_tenant=0,
         ingress_query="app:=edge-proxy",
-        coraza_query='app:=coraza-waf "ModSecurity:"',
         verbose=False,
     )
     assert any("app:=edge-proxy" in q for _, q in queries_seen)
-    assert any('app:=coraza-waf "ModSecurity:"' in q for _, q in queries_seen)
 
 
 def test_port_forward_timeout_raises_clean_error(monkeypatch):
@@ -140,6 +125,6 @@ def test_jsonl_replay_warmup_and_grouped_report(tmp_path):
     rep = run_jsonl_replay(str(access_p), warmup_frac=0.25, verbose=False)
     assert rep["warmup_events"] > 0
     assert rep["evaluated_events"] < rep["total_events"]
-    assert rep["new_detections_beyond_coraza_pl1"] > 0
+    assert rep["new_detections_other_clients"] > 0
     txt = format_replay_report(rep)
     assert "Top New Findings (other clients, grouped):" in txt

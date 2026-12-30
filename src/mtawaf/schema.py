@@ -1,4 +1,4 @@
-"""Canonical telemetry, Coraza signal, and decision schemas for mtawaf."""
+"""Canonical telemetry and decision schemas for mtawaf."""
 
 from __future__ import annotations
 
@@ -19,30 +19,6 @@ class DecisionTier(str, Enum):
 
 
 @dataclass(slots=True)
-class CorazaSignal:
-    """Structured WAF telemetry extracted from Coraza/ModSecurity logs."""
-
-    total_score: int = 0
-    blocked: bool = False
-    listed_block: bool = False
-    matched_rules: list[tuple[int, str]] = field(default_factory=list)
-    tags: list[str] = field(default_factory=list)
-    paranoia_levels: list[int] = field(default_factory=list)
-    matched_vars: list[str] = field(default_factory=list)
-    matched_data: list[str] = field(default_factory=list)
-    body_errors: list[str] = field(default_factory=list)
-    pl1_score: int = 0
-    evaluated: bool = False
-
-    @property
-    def max_paranoia(self) -> int:
-        return max(self.paranoia_levels) if self.paranoia_levels else 0
-
-
-EMPTY_CORAZA = CorazaSignal()
-
-
-@dataclass(slots=True)
 class GeoInfo:
     """Geolocation and network metadata for a client IP."""
 
@@ -57,7 +33,7 @@ class GeoInfo:
 
 @dataclass(slots=True)
 class RequestEvent:
-    """Canonical L7 + WAF + Identity request event."""
+    """Canonical L7 + Identity request event."""
 
     ts: float
     client_ip: str
@@ -81,7 +57,6 @@ class RequestEvent:
     body: str = ""
     raw_body: bytes = b""
     response_body: str = ""
-    coraza: CorazaSignal = field(default_factory=lambda: EMPTY_CORAZA)
     geo: GeoInfo | None = None
     client_kind: str = "other"  # "internal" | "regular" | "other"
     route_template: str = ""
@@ -130,12 +105,11 @@ class Reason:
 
 @dataclass(slots=True)
 class Decision:
-    """Final tiered decision combining Coraza, behavioral, payload ML, and UEBA."""
+    """Final tiered decision combining behavioral, payload ML, protocol, and UEBA signals."""
 
     tier: DecisionTier
     intended_tier: DecisionTier
     risk_score: float
-    crs_score: float
     burst_score: float
     ueba_score: float
     payload_score: float
@@ -159,8 +133,6 @@ class Decision:
     trace_id: str = ""
     raw_path: str = ""
     raw_query: str = ""
-    coraza_rules: list[int] = field(default_factory=list)
-    coraza_matched_data: str = ""
     # How the tier was chosen: the policy rule that fired, the score that
     # drove it and its threshold, every engine's score, any cap, exception
     # or override applied after (policy.combine_decision).
@@ -175,7 +147,6 @@ class Decision:
             "shadow_mode": self.shadow_mode,
             "risk_score": round(float(self.risk_score), 4),
             "scores": {
-                "crs_disambiguator": round(float(self.crs_score), 4),
                 "burst_abuse": round(float(self.burst_score), 4),
                 "ueba": round(float(self.ueba_score), 4),
                 "payload_ml": round(float(self.payload_score), 4),
@@ -231,8 +202,6 @@ class Decision:
         top_reason = ordered_reasons[0] if ordered_reasons else None
 
         matched_sample = next((r.sample for r in ordered_reasons if r.sample), "")
-        if not matched_sample and self.coraza_matched_data:
-            matched_sample = safe_log_snippet(self.coraza_matched_data, 180)
 
         prefix = f"[shadow:{self.intended_tier.value}]" if self.shadow_mode else f"[{self.tier.value}]"
         geo_tag = f" ({self.geo.country})" if self.geo and self.geo.country else ""
@@ -310,8 +279,6 @@ class Decision:
                 "top_reason": top_reason.code if top_reason is not None else "",
                 "top_detail": top_reason.detail[:360] if top_reason is not None else "",
                 "matched_sample": matched_sample,
-                "coraza_rules": ",".join(str(r) for r in self.coraza_rules),
-                "coraza_data": safe_log_snippet(self.coraza_matched_data, 200),
                 "user_agent": self.user_agent[:120],
             },
         })

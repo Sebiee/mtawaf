@@ -119,7 +119,7 @@ def test_response_body_from_config_file_grants_capability():
     assert pipe.capability_tracker.capabilities_granted_total >= 1
 
 
-# --- 2. Requests Coraza answers before ext_proc still count against their client ---------
+# --- 2. Requests a filter answers before ext_proc still count against their client -------
 
 
 def test_response_only_streams_record_upstream_blocks():
@@ -140,16 +140,16 @@ def test_response_only_streams_record_upstream_blocks():
 
     assert svc.response_only_total == 7
     assert pipe.upstream_blocked_total == len(probes)
-    assert out.getvalue() == ""  # Coraza logs the blocks; no duplicate findings
+    assert out.getvalue() == ""  # the filter logs the blocks; no duplicate findings
     assert "mtawaf_ext_proc_upstream_blocked_total 5" in svc.prometheus_metrics()
 
-    # The same client's next request that Coraza lets through carries its blocked history.
+    # The same client's next request that the filter lets through carries its blocked history.
     dec = pipe.evaluate_request(RequestEvent(ts=time.time(), client_ip="203.0.113.9", method="GET",
                                              host="api.example", path="/api/units", query="id=1"))
-    assert "REPEATED_CRS_PROBING" in {r.code for r in dec.reasons}
+    assert "REPEATED_PROBING" in {r.code for r in dec.reasons}
     other = pipe.evaluate_request(RequestEvent(ts=time.time(), client_ip="203.0.113.10", method="GET",
                                                host="api.example", path="/api/units", query="id=1"))
-    assert "REPEATED_CRS_PROBING" not in {r.code for r in other.reasons}
+    assert "REPEATED_PROBING" not in {r.code for r in other.reasons}
 
 
 # --- 4. The client's JA4 (x-tls-ja4 from the gateway) keys anonymous clients -------------

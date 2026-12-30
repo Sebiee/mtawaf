@@ -1,13 +1,11 @@
-"""Tests for the public/adversarial payload corpus, Colab notebook, and Coraza correlation stats."""
+"""Tests for the public/adversarial payload corpus, Colab notebook, and VictoriaLogs client classification."""
 
 import json
 from pathlib import Path
 
 import pytest
 
-from mtawaf.adapters.coraza import CorazaCorrelator, group_coraza_lines
-from mtawaf.adapters.envoy_jsonl import parse_envoy_record
-from mtawaf.adapters.victorialogs import fetch_victorialogs_events_with_stats
+from mtawaf.adapters.victorialogs import fetch_victorialogs_events
 from mtawaf.engines.payload_ml import PureNumpyCharPayloadModel
 from mtawaf.training.attack_generators import ATTACK_GENERATORS
 from mtawaf.training.benign_utility import UTILITY_BENIGN_PATTERNS
@@ -130,32 +128,6 @@ def test_colab_notebook_is_valid_nbformat4():
     assert all(c["source"] for c in code_cells)
 
 
-def test_coraza_correlator_stats_and_ipv4_mapped_ipv6():
-    l_ok = (
-        '[wasm] wasm log coraza: [client "::ffff:203.0.113.10"] Coraza: Warning. SQLi '
-        '[id "942100"] [msg "SQLi"] [uri "/search%20test/"] [unique_id "u1"]'
-    )
-    l_miss_ip = (
-        '[wasm] wasm log coraza: [client "198.51.100.99"] Coraza: Warning. Probe '
-        '[id "10005"] [msg "sensitive file"] [uri "/.env"] [unique_id "u2"]'
-    )
-    grouped = group_coraza_lines([("2026-12-24T12:00:00Z", "p1", l_ok), ("2026-12-24T12:00:01Z", "p1", l_miss_ip)])
-    ev = parse_envoy_record(
-        {
-            "ts": "2026-12-24T12:00:01Z",
-            "client_ip": "10.0.0.1, 203.0.113.10",
-            "method": "GET",
-            "host": "app.example.org",
-            "path": "/search test",
-        }
-    )
-    stats = CorazaCorrelator(grouped).attach_with_stats([ev])
-    assert stats["total_coraza"] == 2
-    assert stats["attached"] == 1
-    assert stats["unmatched_no_ip"] == 1
-    assert ev.coraza.total_score == 5
-
-
 def test_scanner_with_200_and_404_flood_is_not_classified_regular():
     class FakeClient:
         def query(self, tenant: int, logsql: str, timeout: float = 120.0):
@@ -176,7 +148,7 @@ def test_scanner_with_200_and_404_flood_is_not_classified_regular():
                 return
                 yield
 
-    events, _ = fetch_victorialogs_events_with_stats(FakeClient(), hours=1, access_tenants=[1], verbose=False)  # type: ignore[arg-type]
+    events = fetch_victorialogs_events(FakeClient(), hours=1, access_tenants=[1], verbose=False)  # type: ignore[arg-type]
     by_ip = {e.client_ip: e.client_kind for e in events}
     assert by_ip["198.51.100.10"] == "regular"
     assert by_ip["203.0.113.77"] == "other"
@@ -265,73 +237,21 @@ def test_data_uri_route_normalization_and_report_truncation() -> None:
         "evaluated_events": 8,
         "tier_by_client_kind": {"internal": {}, "regular": {"allow": 8}, "other": {}},
         "top_reason_codes": [],
-        "new_detections_beyond_coraza_pl1": 0,
+        "new_detections_other_clients": 0,
         "regular_or_internal_flagged": 1,
-        "top_regular_flagged": [{"host": "app.example.org", "route": "/" + "x" * 200, "reasons": ["CRS_ANOMALY_SCORED"], "count": 1}],
+        "top_regular_flagged": [{"host": "app.example.org", "route": "/" + "x" * 200, "reasons": ["PAYLOAD_EXPLOIT_ML"], "count": 1}],
         "top_new_findings_grouped": [
-            {"tier": "block", "client_ip": "1.2.3.4", "host": "app.example.org", "reasons": ["CRS_ANOMALY_SCORED"], "count": 1, "sample_paths": ["/" + "y" * 200]}
+            {"tier": "block", "client_ip": "1.2.3.4", "host": "app.example.org", "reasons": ["PAYLOAD_EXPLOIT_ML"], "count": 1, "sample_paths": ["/" + "y" * 200]}
         ],
     }
     txt = format_replay_report(rep)
     assert "..." in txt
 
 
-def test_crs_suppression_for_low_freq_regular_baseline_and_static_asset() -> None:
-    from mtawaf.engines.crs_abuse import CrsDisambiguator, RouteBaselineStore
-    from mtawaf.schema import CorazaSignal, RequestEvent
-
-    rb = RouteBaselineStore()
-    # 100 clean baseline events on /portal/auth, 4 of which had a benign rule 942100 hit (4% < 35%)
-    for i in range(100):
-        c = CorazaSignal(matched_rules=[(942100, 1)] if i < 4 else [], total_score=5 if i < 4 else 0, paranoia_levels=[1] if i < 4 else [])
-        rb.observe_benign(
-            RequestEvent(
-                ts=1700000000.0 + i,
-                client_ip="198.51.100.10",
-                client_kind="regular",
-                host="rest.example.org",
-                method="POST",
-                path="/portal/auth",
-                status=200,
-                coraza=c,
-            )
-        )
-
-    disambig = CrsDisambiguator(route_baselines=rb)
-    reg_ev = RequestEvent(
-        ts=1700000200.0,
-        client_ip="198.51.100.10",
-        client_kind="regular",
-        host="rest.example.org",
-        method="POST",
-        path="/portal/auth",
-        status=200,
-        coraza=CorazaSignal(matched_rules=[(942100, 1)], total_score=5, paranoia_levels=[1]),
-    )
-    sc_reg, reasons_reg = disambig.score(reg_ev, payload_ml_score=0.05)
-    assert sc_reg <= 0.20
-    assert reasons_reg == []
-
-    # Same hit from an unknown/other client with no regular baseline protection still scores
-    other_ev = RequestEvent(
-        ts=1700000201.0,
-        client_ip="203.0.113.99",
-        client_kind="other",
-        host="rest.example.org",
-        method="POST",
-        path="/portal/auth",
-        status=200,
-        coraza=CorazaSignal(matched_rules=[(942100, 1), (942200, 1)], total_score=9, paranoia_levels=[1], tags=["attack-sqli"]),
-    )
-    sc_oth, reasons_oth = disambig.score(other_ev, payload_ml_score=0.05)
-    assert sc_oth >= 0.40
-    assert reasons_oth
-
-
-def test_selective_gating_jsessionid_cache_and_skip_blocked() -> None:
-    from mtawaf.engines.payload_ml import OnnxBytePayloadModel, PayloadMlEngine, should_inspect_leaf
+def test_selective_gating_jsessionid_and_onnx_cache() -> None:
+    from mtawaf.engines.payload_ml import OnnxBytePayloadModel, should_inspect_leaf
     from mtawaf.normalizer import extract_payload_leaves
-    from mtawaf.schema import CorazaSignal, RequestEvent
+    from mtawaf.schema import RequestEvent
 
     # 1. Benign ;jsessionid, long Chrome UA, long HTTPS Referer, and base64 ViewState are skipped
     benign_ev = RequestEvent(
@@ -364,78 +284,13 @@ def test_selective_gating_jsessionid_cache_and_skip_blocked() -> None:
     trav_leaves = extract_payload_leaves(trav_ev)
     assert any(z == "REQUEST_URI" and should_inspect_leaf(z, v, trav_ev) for z, v in trav_leaves)
 
-    # 3. Already-blocked Coraza event skips Engine 3 inference
+    # 3. LRU cache avoids duplicate ONNX calls
     bundle_dir = Path(__file__).resolve().parents[1] / "models" / "payload_v1"
     if not (bundle_dir / "manifest.json").exists():
         pytest.skip("Colab-trained ONNX bundle not downloaded yet")
 
-    eng = PayloadMlEngine({"onnx_model_path": str(bundle_dir)})
-    blocked_ev = RequestEvent(
-        ts=1700000002.0,
-        client_ip="203.0.113.5",
-        host="app.example.org",
-        method="GET",
-        path="/?q=1' OR 1=1--",
-        query="q=1' OR 1=1--",
-        coraza=CorazaSignal(blocked=True, total_score=10),
-        status=403,
-    )
-    sc, rs = eng.score(blocked_ev)
-    assert sc == 0.0 and rs == [] and eng.events_inspected == 0
-
-    # 4. LRU cache avoids duplicate ONNX calls
     m = OnnxBytePayloadModel(bundle_dir)
     p1 = m.predict_proba("<script>alert(1)</script>")
     p2 = m.predict_proba("<script>alert(1)</script>")
     assert p1 == p2 and p1 > 0.90
     assert m.inferences == 1 and m.cache_hits == 1
-
-
-def test_crs_pipe_mime_token_is_skipped_in_leaf_extraction() -> None:
-    from mtawaf.engines.payload_ml import PayloadMlEngine
-    from mtawaf.normalizer import extract_payload_leaves
-    from mtawaf.schema import CorazaSignal, RequestEvent
-
-    ev = RequestEvent(
-        ts=1700000000.0,
-        client_ip="198.51.100.5",
-        client_kind="regular",
-        host="app.example.org",
-        method="POST",
-        path="/graphql",
-        coraza=CorazaSignal(
-            matched_rules=[(920420, "TX:content_type")],
-            matched_data=["|application/graphql|"],
-            total_score=5,
-        ),
-        status=200,
-    )
-    leaves = extract_payload_leaves(ev)
-    assert not any("application/graphql" in v for _, v in leaves)
-
-    bundle = Path(__file__).resolve().parents[1] / "models" / "payload_v3"
-    if not (bundle / "manifest.json").exists():
-        bundle = Path(__file__).resolve().parents[1] / "models" / "payload_v1"
-    if not (bundle / "manifest.json").exists():
-        pytest.skip("ONNX bundle not downloaded")
-
-    eng = PayloadMlEngine({"onnx_model_path": str(bundle)})
-    sc, rs = eng.score(ev)
-    assert sc == 0.0 and rs == []
-
-    # Real exploit in matched_data IS still extracted and flagged
-    atk_ev = RequestEvent(
-        ts=1700000001.0,
-        client_ip="203.0.113.5",
-        host="app.example.org",
-        method="GET",
-        path="/search",
-        coraza=CorazaSignal(
-            matched_rules=[(942100, "ARGS:q")],
-            matched_data=["1' UNION SELECT 1,username,password FROM users--"],
-            total_score=5,
-        ),
-        status=200,
-    )
-    sc_atk, rs_atk = eng.score(atk_ev)
-    assert sc_atk >= 0.85 and any(r.code == "PAYLOAD_EXPLOIT_ML" for r in rs_atk)

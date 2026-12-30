@@ -1,4 +1,4 @@
-"""Tests for narrow YAML exceptions, gzip VictoriaLogs streaming, and CorazaCorrelator."""
+"""Tests for narrow YAML exceptions and gzip VictoriaLogs streaming."""
 
 from __future__ import annotations
 
@@ -6,14 +6,14 @@ import gzip
 import io
 from pathlib import Path
 
-from mtawaf.adapters.coraza import CorazaCorrelator, group_coraza_lines
 from mtawaf.adapters.victorialogs import VictoriaLogsClient
+from mtawaf.engines.payload_ml import PayloadMlEngine
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, DecisionTier, RequestEvent
+from mtawaf.schema import DecisionTier, RequestEvent
 
 
-def test_narrow_yaml_exception_suppresses_workflow_jump_but_still_blocks_sqli(tmp_path: Path) -> None:
+def test_narrow_yaml_exception_suppresses_workflow_jump_but_still_flags_sqli(tmp_path: Path) -> None:
     cfg_p = tmp_path / "cfg.yaml"
     cfg_p.write_text(
         """
@@ -37,7 +37,12 @@ exceptions:
         encoding="utf-8",
     )
     cfg = PolicyConfig.from_yaml(cfg_p)
-    pipe = MtawafPipeline(cfg)
+
+    class _SqliStubModel:
+        def predict_proba(self, text: str) -> float:
+            return 0.99 if "UNION SELECT" in text.upper() else 0.0
+
+    pipe = MtawafPipeline(cfg, payload_engine=PayloadMlEngine(cfg.payload_ml, model=_SqliStubModel()))
 
     # Warm up actor on /api/v1/jobs for >= 25 events
     for i in range(26):
@@ -68,7 +73,8 @@ exceptions:
     assert dec_legit.reasons == []
     assert pipe.suppressed_by_exception.get("job-listener-zip-download") == 1
 
-    # 2. Same IP + host + route with an actual SQLi Coraza block MUST STILL BLOCK
+    # 2. Same IP + host + route with an actual SQLi payload is still flagged
+    #    (internal clients are capped at ALERT)
     sqli_ev = RequestEvent(
         ts=1700000105.0,
         client_ip="198.51.100.14",
@@ -77,11 +83,11 @@ exceptions:
         method="GET",
         path="/api/v1/export-bundle",
         query="id=1' UNION SELECT 1,2--",
-        coraza=CorazaSignal(total_score=10, blocked=True, matched_rules=[(942100, "ARGS:id")]),
-        status=406,
+        status=200,
     )
     dec_sqli = pipe.process_event(sqli_ev)
-    assert dec_sqli.intended_tier == DecisionTier.BLOCK
+    assert dec_sqli.intended_tier == DecisionTier.ALERT
+    assert any(r.code == "PAYLOAD_EXPLOIT_ML" for r in dec_sqli.reasons)
 
     # 3. Expired rule does NOT suppress /admin
     expired_ev = RequestEvent(
@@ -97,7 +103,7 @@ exceptions:
     assert dec_exp.intended_tier != DecisionTier.ALLOW
 
 
-def test_victorialogs_gzip_streaming_and_coraza_correlator_fast_path(monkeypatch) -> None:
+def test_victorialogs_gzip_streaming(monkeypatch) -> None:
     payload = b'{"_time":"2026-12-24T12:00:00Z","client.address":"203.0.113.5"}\n'
     gz_bytes = gzip.compress(payload)
 
@@ -114,18 +120,3 @@ def test_victorialogs_gzip_streaming_and_coraza_correlator_fast_path(monkeypatch
     with VictoriaLogsClient(url="http://127.0.0.1:9428", verbose=False) as cl:
         rows = cl.query(1, "_time:1h")
     assert len(rows) == 1 and rows[0]["client.address"] == "203.0.113.5"
-
-    # CorazaCorrelator fast-skip + unmatched diagnostics
-    lines = [
-        (1700000000.0, "pod-1", '[client "203.0.113.5"] Coraza: Warning. [id "942100"] [uri "/search"] [unique_id "u1"]'),
-        (1700000001.0, "pod-1", '[client "203.0.113.99"] Coraza: Warning. [id "942100"] [uri "/missing"] [unique_id "u2"]'),
-    ]
-    grouped = group_coraza_lines(lines)
-    evs = [
-        RequestEvent(ts=1700000000.0, client_ip="198.51.100.1", host="a.example", method="GET", path="/ok"),
-        RequestEvent(ts=1700000000.0, client_ip="203.0.113.5", host="a.example", method="GET", path="/search", request_id="u1"),
-    ]
-    stats = CorazaCorrelator(grouped).attach_with_stats(evs)
-    assert stats["attached"] == 1
-    assert stats["unmatched_no_ip"] == 1
-    assert evs[1].coraza.total_score == 5

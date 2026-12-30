@@ -13,7 +13,7 @@ internal_cidrs:
 
 policy:
   # Optional built-in preset: permissive | balanced | strict.
-  # Any explicit threshold, capability, or embedded_coraza field overrides the preset.
+  # Any explicit threshold or capability overrides the preset.
   # preset: "balanced"
   # Optional per-host / per-route / per-method profiles (most specific match wins):
   # profiles:
@@ -28,8 +28,6 @@ policy:
   # Optional per-capability enforcement mode (off | shadow | step_up | enforce):
   # capabilities:
   #   static_rules: "enforce"
-  #   crs: "enforce"
-  #   crs_disambiguator: "shadow"
   #   burst_abuse: "shadow"
   #   protocol: "shadow"
   #   payload_ml: "shadow"
@@ -47,14 +45,15 @@ policy:
   step_up_score_threshold: 0.52
   alert_score_threshold: 0.38
 
-# Optional in-process native Coraza v3 + CRS v4 sensor (libcoraza_crs.so):
-# embedded_coraza:
-#   enabled: true
-#   max_paranoia: 2
-#   waf_bodies: "log"           # off | log | reject
-#   crs_block_threshold: 15     # default PL1 anomaly score threshold (0 disables CRS PL1 block)
-#   crs_host_thresholds:        # optional per-host overrides
-#     api.example.org: 10
+# Request body size limits (enforced through the static_rules capability):
+# a body over its limit is a finding (log) or refused with 413 (reject).
+body_limits:
+  mode: "log"                 # off | log | reject
+  default_kib: 128            # any body
+  multipart_kib: 8192         # a multipart upload to an exceptions_kib path
+  max_fields_kib: 512         # form fields together
+  # exceptions_kib:           # paths whose non-multipart bodies may be bigger
+  #   /upload: 512
 
 ext_proc:
   grpc_host: "0.0.0.0"
@@ -62,9 +61,8 @@ ext_proc:
   max_workers: 16
   metrics_host: "127.0.0.1"
   metrics_port: 8085
+  # The most body bytes mtawaf buffers per request; body_limits raises it as needed.
   max_body_bytes: 16384
-  trust_coraza_headers: true
-  strip_coraza_headers: true
   inject_risk_headers: true
   min_emit_tier: "alert"       # allow | watch | alert | step_up | throttle | block
   output_format: "ocsf"        # ocsf | json
@@ -75,8 +73,8 @@ ext_proc:
   # key is reported at start.
   inspect_response_body: false
   max_response_body_bytes: 16384
-  # Statuses of a stream answered before ext_proc (Coraza's deny statuses): such a
-  # request is recorded against its client. Needs request.* response attributes
+  # Statuses of a stream another filter answered before ext_proc (a rate or size
+  # limit): such a request is recorded against its client. Needs request.* response attributes
   # (docs/envoy-gateway-ext-proc.yaml).
   upstream_block_statuses: [400, 403, 406, 413]
   # Hot-reload ConfigMap ..data watcher / poll interval & pre-apply backtest dry-run gate:
@@ -127,10 +125,6 @@ ueba:
 # Optional Engine 3 ONNX payload model:
 # payload_ml:
 #   onnx_model_path: "models/payload_v3"
-
-# Optional Engine 1 local GBDT + route baseline bundle:
-# crs_abuse:
-#   model_dir: "models/crs_gbdt_v1"
 
 # Optional GeoIP MMDBs (`mtawaf fetch-geoip`):
 # geo:

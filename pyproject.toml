@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mtawaf"
-version = "0.8.0"
-description = "More Than A WAF: Coraza/Envoy companion combining CRS PL2-4 ML disambiguation, burst abuse detection, selective byte-level payload ML, and account/JA4 UEBA"
+version = "0.9.0"
+description = "More Than A WAF: a standalone Envoy ext_proc WAF combining byte-level payload ML, protocol and static rules, body limits, burst abuse detection, capability/BOLA tracking, cohort defense and account/JA4 UEBA"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
-keywords = ["waf", "coraza", "envoy", "ext-proc", "ueba", "security", "onnx", "kubernetes"]
+keywords = ["waf", "envoy", "ext-proc", "ueba", "security", "onnx", "kubernetes"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: System Administrators",

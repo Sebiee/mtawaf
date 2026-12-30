@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 
-from mtawaf.engines.crs_abuse import CrsDisambiguator
 from mtawaf.engines.payload_ml import should_inspect_leaf
 from mtawaf.engines.payload_verifiers import verify_leaf
 from mtawaf.engines.protocol import ProtocolEnvelopeEngine
@@ -16,7 +15,7 @@ from mtawaf.normalizer import (
     is_binary_content_type,
     is_static_asset,
 )
-from mtawaf.schema import CorazaSignal, RequestEvent
+from mtawaf.schema import RequestEvent
 
 
 def _ev(
@@ -26,7 +25,6 @@ def _ev(
     query: str = "",
     headers: dict[str, str] | None = None,
     body: str = "",
-    coraza: CorazaSignal | None = None,
     client_kind: str = "other",
 ) -> RequestEvent:
     return RequestEvent(
@@ -40,7 +38,6 @@ def _ev(
         headers=headers or {},
         body=body,
         raw_body=body.encode("utf-8", errors="replace"),
-        coraza=coraza or CorazaSignal(),
         client_kind=client_kind,
     )
 
@@ -174,50 +171,3 @@ def test_verifiers_jsfuck_attr_breakout_cli_flags_backtick_and_smtp():
 
     assert verify_leaf("body:email", "a@b.example\r\nRCPT TO:<evil@b.example>").action == "confirm_attack"
     assert verify_leaf("body:note", "Line 1\nData\nLine 3").action != "confirm_attack"
-
-
-def test_crs_disambiguator_pl2_fp_suppression_vs_tp_confirmation():
-    dis = CrsDisambiguator()
-
-    # FP: 932236 solely on ARGS_NAMES:id
-    ev_id = _ev(
-        query="id=1042&page=1",
-        coraza=CorazaSignal(total_score=5, matched_rules=[(932236, "pl2")], paranoia_levels=[2], matched_vars=["ARGS_NAMES:id"], matched_data=["id"]),
-    )
-    p_id, r_id = dis.score(ev_id, payload_ml_score=0.01, payload_ml_inspected=True)
-    assert p_id < 0.30 and not r_id
-
-    # FP: 931130 on same-site OAuth redirect_uri
-    ev_oauth = _ev(
-        host="auth.example.org",
-        query="redirect_uri=https%3A%2F%2Fapp.example.org%2Fcallback",
-        coraza=CorazaSignal(total_score=5, matched_rules=[(931130, "pl2")], paranoia_levels=[2], matched_vars=["ARGS:redirect_uri"], matched_data=["https://app.example.org/callback"]),
-    )
-    p_oa, r_oa = dis.score(ev_oauth, payload_ml_score=0.01, payload_ml_inspected=True)
-    assert p_oa < 0.30 and not r_oa
-
-    # FP: single-rule noisy PL2 prose hit cleared by Engine 3
-    ev_prose = _ev(
-        method="POST",
-        body=">>> It's response was: ok",
-        coraza=CorazaSignal(total_score=5, matched_rules=[(942120, "pl2")], paranoia_levels=[2]),
-    )
-    p_pr, r_pr = dis.score(ev_prose, payload_ml_score=0.005, payload_ml_inspected=True)
-    assert p_pr < 0.30 and not r_pr
-
-    # TP: cross-domain 931130 with @ userinfo & .svg
-    ev_rfi = _ev(
-        host="search.example.org",
-        query="u=https%3A%2F%2Ftrusted.example.org%40evil.example%2Fpoc.svg",
-        coraza=CorazaSignal(total_score=5, matched_rules=[(931130, "pl2")], paranoia_levels=[2], matched_data=["https://trusted.example.org@evil.example/poc.svg"]),
-    )
-    p_rfi, r_rfi = dis.score(ev_rfi, payload_ml_score=0.01, payload_ml_inspected=True)
-    assert p_rfi >= 0.70 and r_rfi
-
-    # TP: 920271 invalid URI bytes
-    ev_920 = _ev(
-        path="/test",
-        coraza=CorazaSignal(total_score=5, matched_rules=[(920271, "pl2")], paranoia_levels=[2]),
-    )
-    p_920, r_920 = dis.score(ev_920, payload_ml_score=0.01, payload_ml_inspected=True)
-    assert p_920 >= 0.60 and r_920

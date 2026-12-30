@@ -13,15 +13,15 @@ from mtawaf.backtest import DecisionSnapshot, HistoricalBacktestGate
 from mtawaf.engines.active_defense import ActiveDefenseEngine
 from mtawaf.engines.capability import CapabilityTracker
 from mtawaf.engines.cohort import CohortCampaignEngine
-from mtawaf.engines.crs_abuse import CORAZA_HIT_SCORE, BurstAbuseTracker, CrsDisambiguator, RouteBaselineStore
-from mtawaf.engines.embedded_coraza import EmbeddedCorazaEngine
+from mtawaf.engines.body_limits import BodyLimitsEngine
+from mtawaf.engines.burst_abuse import ATTACK_HIT_SCORE, BurstAbuseTracker, RouteBaselineStore
 from mtawaf.engines.payload_ml import _UNSET as _PAYLOAD_MODEL_UNSET, PayloadMlEngine
 from mtawaf.engines.protocol import ProtocolEnvelopeEngine
 from mtawaf.engines.ueba import UebaEngine, UebaStore
 from mtawaf.geo import DEFAULT_VPN_DC_ASNS, GeoResolver, MaxMindGeoResolver, StaticGeoResolver
 from mtawaf.normalizer import decompress_bounded, extract_bearer_principal, is_static_asset, normalize_route
 from mtawaf.policy import PolicyConfig, apply_exceptions, combine_decision, reason_capability_key
-from mtawaf.schema import CorazaSignal, Decision, DecisionTier, Reason, RequestEvent
+from mtawaf.schema import Decision, DecisionTier, Reason, RequestEvent
 from mtawaf.summarizer import AsyncCampaignSummarizer, CampaignBrief
 
 
@@ -31,14 +31,13 @@ _RECON_PROBE_PATH_RE = re.compile(
 
 
 class MtawafPipeline:
-    """Orchestrates normalization, Engines 1-3, tiered policy, and metrics."""
+    """Orchestrates normalization, the detection engines, tiered policy, and metrics."""
 
     def __init__(
         self,
         cfg: PolicyConfig | None = None,
         *,
         geo: GeoResolver | None = None,
-        crs_disambiguator: CrsDisambiguator | None = None,
         payload_engine: PayloadMlEngine | None = None,
         ueba_engine: UebaEngine | None = None,
     ) -> None:
@@ -56,22 +55,10 @@ class MtawafPipeline:
         else:
             self.geo = StaticGeoResolver()
 
-        if crs_disambiguator is not None:
-            self.crs_disambiguator = crs_disambiguator
-            self.route_baselines = crs_disambiguator.route_baselines
-            self._crs_model_dir: str = str(self.cfg.crs_abuse.get("model_dir") or self.cfg.crs_abuse.get("gbdt_model_path") or "").strip()
-        elif self.cfg.crs_abuse.get("model_dir") or self.cfg.crs_abuse.get("gbdt_model_path"):
-            m_dir = str(self.cfg.crs_abuse.get("model_dir") or self.cfg.crs_abuse.get("gbdt_model_path")).strip()
-            self.crs_disambiguator = CrsDisambiguator.load_bundle(m_dir)
-            self.route_baselines = self.crs_disambiguator.route_baselines
-            self._crs_model_dir = m_dir
-        else:
-            self.route_baselines = RouteBaselineStore()
-            self.crs_disambiguator = CrsDisambiguator(self.route_baselines)
-            self._crs_model_dir = ""
+        self.route_baselines = RouteBaselineStore()
         self.capability_tracker = CapabilityTracker(self.cfg.capability)
         self.burst_tracker = BurstAbuseTracker(
-            self.cfg.crs_abuse,
+            self.cfg.burst_abuse,
             route_baselines=self.route_baselines,
             is_granted_id=self.capability_tracker.has_granted_capability,
             has_family_cap=self.capability_tracker.has_any_family_capability,
@@ -80,9 +67,7 @@ class MtawafPipeline:
         self.ueba_engine = ueba_engine or UebaEngine(UebaStore(self.cfg.state_db_path), self.cfg.ueba)
         self.ueba_engine.store.attach_route_baselines(self.route_baselines, load=True)
         self.protocol_engine = ProtocolEnvelopeEngine(self.cfg.protocol)
-        self.embedded_coraza: EmbeddedCorazaEngine | None = (
-            EmbeddedCorazaEngine(self.cfg.embedded_coraza) if self.cfg.embedded_coraza.get("enabled") else None
-        )
+        self.body_limits = BodyLimitsEngine(self.cfg.body_limits)
         self.active_defense = ActiveDefenseEngine(self.cfg.active_defense, kv=self.ueba_engine.store)
         self.backtest_gate = HistoricalBacktestGate(self.cfg.backtest)
         self.burst_tracker.backtest_gate = self.backtest_gate
@@ -126,7 +111,7 @@ class MtawafPipeline:
         self._latencies_ms: deque[float] = deque(maxlen=2048)
         self._internal_ip_cache: dict[str, bool] = {}
         self._req_had_env_dev: OrderedDict[str, bool] = OrderedDict()
-        self._req_eff_crs: OrderedDict[str, int] = OrderedDict()
+        self._req_attack_signal: OrderedDict[str, int] = OrderedDict()
 
     def _is_internal_ip(self, ip: str) -> bool:
         cached = self._internal_ip_cache.get(ip)
@@ -164,7 +149,7 @@ class MtawafPipeline:
         self,
         event: RequestEvent,
         intended: DecisionTier,
-        effective_crs_score: int | None = None,
+        attack_signal: int | None = None,
     ) -> None:
         if event.client_kind == "internal" or is_static_asset(event.method, event.path, event.query):
             return
@@ -180,18 +165,18 @@ class MtawafPipeline:
                 rec.append(0)
             self._earned_regular.move_to_end(k)
 
-        crs_val = event.coraza.total_score if effective_crs_score is None else int(effective_crs_score)
+        attack_val = int(attack_signal or 0)
         is_param_404 = (
             event.status == 404
             and bool(event.extracted_resource_id)
-            and crs_val == 0
+            and attack_val == 0
             and intended == DecisionTier.ALLOW
             and (
                 self.burst_tracker.has_route_creation(event.client_ip, event.route_template, event.ts)
                 or self.capability_tracker.has_any_family_capability(event)
             )
         )
-        if (event.status in (401, 403, 404, 422) and not is_param_404) or crs_val > 0 or intended != DecisionTier.ALLOW:
+        if (event.status in (401, 403, 404, 422) and not is_param_404) or attack_val > 0 or intended != DecisionTier.ALLOW:
             rec[1] += 1
             if rec[0] < 10 and rec[1] >= 2:
                 rec[0] = 0
@@ -225,11 +210,7 @@ class MtawafPipeline:
             hm.observe_status(ev.status)
             if ev.headers and ev.status < 400:
                 hm.observe_envelope(ev.method, ev.route_template, ev.headers, len(ev.body))
-            if (
-                ev.status < 400
-                and not (ev.coraza.blocked or ev.coraza.listed_block)
-                and not is_static_asset(ev.method, ev.path, ev.query)
-            ):
+            if ev.status < 400 and not is_static_asset(ev.method, ev.path, ev.query):
                 self.backtest_gate.record_benign(ev)
         for (_, host, route), ids in id_windows.items():
             self.route_baselines.observe_actor_route_ids(host, route, len(ids))
@@ -239,7 +220,6 @@ class MtawafPipeline:
         event: RequestEvent,
         *,
         prev_route: str,
-        crs_score: float,
         burst_score: float,
         ueba_score: float,
         payload_score: float,
@@ -261,7 +241,6 @@ class MtawafPipeline:
             eff_cfg,
             event,
             explain=explain,
-            crs_score=crs_score,
             burst_score=burst_score,
             ueba_score=ueba_score,
             payload_score=payload_score,
@@ -280,7 +259,6 @@ class MtawafPipeline:
                 eff_cfg,
                 event,
                 prev_route=prev_route,
-                crs_score=crs_score,
                 burst_score=burst_score,
                 ueba_score=ueba_score,
                 payload_score=payload_score,
@@ -306,10 +284,10 @@ class MtawafPipeline:
         return enforced, intended, risk_score, reasons, explain
 
     @staticmethod
-    def _split_embedded_reasons(emb_rs: list[Reason]) -> tuple[float, float]:
+    def _split_body_limit_reasons(body_rs: list[Reason]) -> tuple[float, float]:
         waf_body_sc = 0.0
         static_sc = 0.0
-        for r in emb_rs:
+        for r in body_rs:
             sc = float(r.score)
             if r.code in {"PROTOCOL_BODY_LIMIT_EXCEEDED", "PROTOCOL_MALFORMED_BODY"} and sc >= 0.90:
                 waf_body_sc = max(waf_body_sc, sc)
@@ -317,36 +295,24 @@ class MtawafPipeline:
                 static_sc = max(static_sc, sc)
         return waf_body_sc, static_sc
 
-    def _compute_effective_crs(
+    def _compute_attack_signal(
         self,
         event: RequestEvent,
         *,
-        crs_score: float,
         payload_score: float,
         hard_p: float = 0.0,
         soft_p: float = 0.0,
-        had_env_dev: bool = False,
     ) -> int:
-        raw = int(event.coraza.total_score)
-        if raw <= 0:
-            if event.client_kind not in ("internal", "regular"):
-                nat = max(payload_score, hard_p, soft_p)
-                if nat >= self.cfg.alert_score_threshold:
-                    return 5
-                if nat >= self.cfg.watch_score_threshold:
-                    return 4
-                if payload_score >= 0.17 or soft_p >= self.cfg.watch_score_threshold:
-                    return 3
-            return 0
-        if event.coraza.blocked or event.coraza.listed_block:
-            return raw
-        if not (crs_score > 0.20 or payload_score >= 0.25):
-            return 0
-        st = self.route_baselines.get(event.host, event.route_template)
-        fp_prior = st.known_fp_ratio([r[0] for r in event.coraza.matched_rules]) if st is not None else 0.0
-        weighted = int(round(raw * (1.0 - 0.85 * fp_prior)))
-        floor = 1 if crs_score >= self.cfg.alert_score_threshold else 0
-        return max(floor, weighted)
+        """How strongly this request looked like an attack (0-5), for the client's burst window and trust."""
+        if event.client_kind not in ("internal", "regular"):
+            nat = max(payload_score, hard_p, soft_p)
+            if nat >= self.cfg.alert_score_threshold:
+                return 5
+            if nat >= self.cfg.watch_score_threshold:
+                return 4
+            if payload_score >= 0.17 or soft_p >= self.cfg.watch_score_threshold:
+                return 3
+        return 0
 
     def reload_config(
         self,
@@ -354,21 +320,13 @@ class MtawafPipeline:
         *,
         prepared_payload_model: Any = _PAYLOAD_MODEL_UNSET,
         prepared_payload_meta: tuple[str, str] = ("", ""),
-        prepared_crs_disambiguator: CrsDisambiguator | None = None,
-        prepared_crs_dir: str | None = None,
     ) -> None:
         """Apply updated policy/profiles/exceptions/engines/models without dropping learned state."""
         new_cfg._profile_cache.clear()
         self.cfg = new_cfg
         self._internal_nets = [ipaddress.ip_network(c, strict=False) for c in new_cfg.internal_cidrs]
         self._internal_ip_cache.clear()
-        if new_cfg.embedded_coraza.get("enabled"):
-            if self.embedded_coraza is None:
-                self.embedded_coraza = EmbeddedCorazaEngine(new_cfg.embedded_coraza)
-            else:
-                self.embedded_coraza.reconfigure(new_cfg.embedded_coraza)
-        elif self.embedded_coraza is not None:
-            self.embedded_coraza.reconfigure({"enabled": False})
+        self.body_limits.reconfigure(new_cfg.body_limits)
         self.active_defense.reconfigure(new_cfg.active_defense, kv=self.ueba_engine.store)
         self.payload_engine.reconfigure(
             new_cfg.payload_ml,
@@ -376,11 +334,6 @@ class MtawafPipeline:
             new_path=prepared_payload_meta[0],
             new_sig=prepared_payload_meta[1],
         )
-        if prepared_crs_disambiguator is not None:
-            self.crs_disambiguator = prepared_crs_disambiguator
-            self.crs_disambiguator.route_baselines = self.route_baselines
-            if prepared_crs_dir is not None:
-                self._crs_model_dir = prepared_crs_dir
         self.cohort_engine.reconfigure(new_cfg.cohort)
         self.backtest_gate.reconfigure(new_cfg.backtest)
 
@@ -390,32 +343,18 @@ class MtawafPipeline:
         *,
         total_raw_body_len: int | None = None,
     ) -> tuple[str | None, bool, float, list[Reason], bool, int | None, list[Reason]]:
-        """Thread-safe decompression + embedded Coraza + Engine 3 scoring (runs outside ext_proc lock)."""
+        """Thread-safe decompression + body limits + payload ML scoring (runs outside ext_proc lock)."""
         decompressed_body, dec_ok = self.protocol_engine.try_decompress_body(event)
-        emb_status: int | None = None
-        emb_reasons: list[Reason] = []
-        if (
-            self.embedded_coraza is not None
-            and self.embedded_coraza.enabled
-            and not (
-                event.coraza.evaluated
-                or event.coraza.total_score > 0
-                or event.coraza.matched_rules
-                or event.coraza.blocked
-                or event.coraza.listed_block
-            )
-        ):
-            cz_sig, emb_status, emb_reasons = self.embedded_coraza.evaluate(
-                event,
-                total_raw_body_len=total_raw_body_len,
-                decompressed_body=decompressed_body,
-            )
-            event.coraza = cz_sig
+        body_status, body_reasons = self.body_limits.evaluate(
+            event,
+            total_raw_body_len=total_raw_body_len,
+            decompressed_body=decompressed_body,
+        )
         payload_score, payload_reasons, payload_inspected = self.payload_engine.score_detailed(
             event,
             body_override=decompressed_body,
         )
-        return decompressed_body, dec_ok, payload_score, payload_reasons, payload_inspected, emb_status, emb_reasons
+        return decompressed_body, dec_ok, payload_score, payload_reasons, payload_inspected, body_status, body_reasons
 
     def precompute_request_payload(
         self,
@@ -432,7 +371,7 @@ class MtawafPipeline:
         event: RequestEvent,
         *,
         precomputed_payload: tuple[str | None, bool, float, list[Reason], bool] | None = None,
-        embedded_reasons: list[Reason] | None = None,
+        body_limit_reasons: list[Reason] | None = None,
         precompute_ms: float = 0.0,
     ) -> Decision:
         """Request-phase scoring for Envoy ext_proc (before upstream status/bytes are known)."""
@@ -446,19 +385,11 @@ class MtawafPipeline:
                 prev_route = prev_prof.last_route
 
         host_model = self.ueba_engine.store.get_host_model(event.host)
-        recent_4xx_rate, recent_crs_hits = self.burst_tracker.peek_stats(event.client_ip, event.ts)
-        emb_rs = list(embedded_reasons) if embedded_reasons else []
+        body_rs = list(body_limit_reasons) if body_limit_reasons else []
         if precomputed_payload is not None:
             _, dec_ok, payload_score, payload_reasons, payload_inspected = precomputed_payload
         else:
-            _, dec_ok, payload_score, payload_reasons, payload_inspected, _, emb_rs = self.precompute_request_signals(event)
-        crs_score, crs_reasons = self.crs_disambiguator.score(
-            event,
-            recent_4xx_rate=recent_4xx_rate,
-            recent_crs_hits=recent_crs_hits,
-            payload_ml_score=payload_score,
-            payload_ml_inspected=payload_inspected,
-        )
+            _, dec_ok, payload_score, payload_reasons, payload_inspected, _, body_rs = self.precompute_request_signals(event)
         burst_score, burst_reasons = self.burst_tracker.peek_burst_score(
             event,
             host_5xx_rate=host_model.baseline_5xx_rate(),
@@ -468,28 +399,25 @@ class MtawafPipeline:
             event,
             host_model,
             payload_score=payload_score,
-            crs_score=crs_score,
             decompressed_ok=dec_ok,
         )
         waf_body_sc = 0.0
-        if emb_rs:
-            proto_reasons = proto_reasons + emb_rs
-            waf_body_sc, emb_static_sc = self._split_embedded_reasons(emb_rs)
-            hard_p = max(hard_p, emb_static_sc)
+        if body_rs:
+            proto_reasons = proto_reasons + body_rs
+            waf_body_sc, body_soft_sc = self._split_body_limit_reasons(body_rs)
+            hard_p = max(hard_p, body_soft_sc)
         req_key = event.request_id or str(id(event))
         self._req_had_env_dev[req_key] = bool(had_env_dev)
         if len(self._req_had_env_dev) > 4096:
             self._req_had_env_dev.popitem(last=False)
-        self._req_eff_crs[req_key] = self._compute_effective_crs(
+        self._req_attack_signal[req_key] = self._compute_attack_signal(
             event,
-            crs_score=crs_score,
             payload_score=payload_score,
             hard_p=hard_p,
             soft_p=soft_p,
-            had_env_dev=bool(had_env_dev),
         )
-        if len(self._req_eff_crs) > 4096:
-            self._req_eff_crs.popitem(last=False)
+        if len(self._req_attack_signal) > 4096:
+            self._req_attack_signal.popitem(last=False)
         q_score, q_reasons = self.active_defense.check_quarantine(event)
         c_score, c_reasons = self.active_defense.check_canary_request(event)
         cm_hard, cm_soft, cm_reasons = self.active_defense.check_cohort_mitigation(event)
@@ -497,8 +425,7 @@ class MtawafPipeline:
         cap_score, cap_reasons = self.capability_tracker.score_request(event)
 
         reasons = (
-            crs_reasons
-            + burst_reasons
+            burst_reasons
             + payload_reasons
             + ueba_reasons
             + proto_reasons
@@ -510,7 +437,6 @@ class MtawafPipeline:
         enforced, intended, risk_score, reasons, explain = self._finalize_decision(
             event,
             prev_route=prev_route,
-            crs_score=crs_score,
             burst_score=burst_score,
             ueba_score=ueba_score,
             payload_score=payload_score,
@@ -526,7 +452,7 @@ class MtawafPipeline:
         eff_cfg = self.cfg.effective_for(event) if self.cfg.profiles else self.cfg
         if (
             intended == DecisionTier.STEP_UP
-            and max(crs_score, payload_score, hard_p, waf_body_sc, cap_score, ad_score, cm_hard) < eff_cfg.alert_score_threshold
+            and max(payload_score, hard_p, waf_body_sc, cap_score, ad_score, cm_hard) < eff_cfg.alert_score_threshold
             and self.active_defense.has_valid_clearance(event)
         ):
             explain["override"] = f"{intended.value} lifted to allow: valid step-up clearance"
@@ -544,10 +470,6 @@ class MtawafPipeline:
                 client_kind=event.client_kind,
                 actor_id=event.actor_id,
                 prev_route=prev_route,
-                coraza_total_score=int(event.coraza.total_score),
-                coraza_blocked=bool(event.coraza.blocked),
-                coraza_listed_block=bool(event.coraza.listed_block),
-                crs_score=crs_score,
                 burst_score=burst_score,
                 ueba_score=ueba_score,
                 payload_score=payload_score,
@@ -560,11 +482,7 @@ class MtawafPipeline:
                 soft_cohort_score=cm_soft,
                 waf_body_score=waf_body_sc,
                 reasons=tuple((r.engine, r.code, float(r.score)) for r in reasons) if reasons else (),
-                is_benign=(
-                    not (event.coraza.blocked or event.coraza.listed_block)
-                    and event.client_kind in ("internal", "regular")
-                    and intended == DecisionTier.ALLOW
-                ),
+                is_benign=event.client_kind in ("internal", "regular") and intended == DecisionTier.ALLOW,
                 enforced_tier=enforced.value,
                 intended_tier=intended.value,
             )
@@ -584,7 +502,6 @@ class MtawafPipeline:
             tier=enforced,
             intended_tier=intended,
             risk_score=risk_score,
-            crs_score=crs_score,
             burst_score=burst_score,
             ueba_score=ueba_score,
             payload_score=payload_score,
@@ -606,8 +523,6 @@ class MtawafPipeline:
             trace_id=event.trace_id,
             raw_path=event.path,
             raw_query=event.query,
-            coraza_rules=[r[0] for r in event.coraza.matched_rules],
-            coraza_matched_data=event.coraza.matched_data[0] if event.coraza.matched_data else "",
             capability_score=cap_score,
             active_defense_score=max(ad_score, cm_hard),
         )
@@ -636,14 +551,14 @@ class MtawafPipeline:
         host_model = self.ueba_engine.store.get_host_model(event.host)
         req_key = event.request_id or str(id(event))
         had_env_dev = self._req_had_env_dev.pop(req_key, False)
-        eff_crs = self._req_eff_crs.pop(req_key, None)
+        attack_signal = self._req_attack_signal.pop(req_key, None)
         if (
-            (eff_crs or 0) == 0
+            (attack_signal or 0) == 0
             and event.client_kind not in ("internal", "regular")
             and event.status in (401, 403, 404)
             and _RECON_PROBE_PATH_RE.search(event.path)
         ):
-            eff_crs = 4
+            attack_signal = 4
         host_model.observe_status(event.status)
         if event.status < 400 and event.headers:
             host_model.observe_envelope(event.method, event.route_template, event.headers, len(event.body))
@@ -651,7 +566,7 @@ class MtawafPipeline:
 
         burst_score, burst_reasons = self.burst_tracker.score_and_update(
             event,
-            effective_crs_score=eff_crs,
+            attack_score=attack_signal or 0,
             host_5xx_rate=host_model.baseline_5xx_rate(),
         )
         ueba_score, ueba_reasons = self.ueba_engine.score_response_exfil(event, persist=True)
@@ -662,9 +577,7 @@ class MtawafPipeline:
         )
 
         had_bad = bool(
-            event.coraza.blocked
-            or event.coraza.listed_block
-            or (eff_crs if eff_crs is not None else event.coraza.total_score) >= 4
+            (attack_signal or 0) >= 4
             or burst_score >= self.cfg.alert_score_threshold
             or hard_p >= self.cfg.alert_score_threshold
         )
@@ -678,7 +591,6 @@ class MtawafPipeline:
         enforced, intended, risk_score, reasons, explain = self._finalize_decision(
             event,
             prev_route=prev_route,
-            crs_score=0.0,
             burst_score=burst_score,
             ueba_score=ueba_score,
             payload_score=0.0,
@@ -691,7 +603,7 @@ class MtawafPipeline:
 
         if intended == DecisionTier.ALLOW and event.status < 400:
             self.route_baselines.observe_benign(event)
-            if (eff_crs or 0) == 0 and not is_static_asset(event.method, event.path, event.query):
+            if (attack_signal or 0) == 0 and not is_static_asset(event.method, event.path, event.query):
                 self.backtest_gate.record_benign(event)
             if event.client_kind in ("internal", "regular") and event.extracted_resource_id:
                 n_ids = self.burst_tracker.distinct_route_ids(event.client_ip, event.route_template, event.ts)
@@ -700,7 +612,7 @@ class MtawafPipeline:
         elif intended != DecisionTier.ALLOW:
             for r in reasons:
                 self.reason_counts[r.code] = self.reason_counts.get(r.code, 0) + 1
-        self._update_earned_trust(event, intended, effective_crs_score=eff_crs)
+        self._update_earned_trust(event, intended, attack_signal=attack_signal)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         self._latencies_ms.append(latency_ms)
@@ -710,7 +622,6 @@ class MtawafPipeline:
             tier=enforced,
             intended_tier=intended,
             risk_score=risk_score,
-            crs_score=0.0,
             burst_score=burst_score,
             ueba_score=ueba_score,
             payload_score=0.0,
@@ -732,26 +643,22 @@ class MtawafPipeline:
             trace_id=event.trace_id,
             raw_path=event.path,
             raw_query=event.query,
-            coraza_rules=[r[0] for r in event.coraza.matched_rules],
-            coraza_matched_data=event.coraza.matched_data[0] if event.coraza.matched_data else "",
         )
 
     def observe_upstream_block(self, event: RequestEvent, status: int) -> None:
-        """Record a request the WAF in front of mtawaf (Coraza) answered itself.
+        """Record a request a filter in front of mtawaf answered itself.
 
-        mtawaf never scored it, but its client did send it: it counts as a CRS hit in the
-        client's burst window (so repeated blocked probing raises REPEATED_CRS_PROBING on
+        mtawaf never scored it, but its client did send it: it counts as an attack hit in
+        the client's burst window (so repeated blocked probing raises REPEATED_PROBING on
         the client's next requests) and ends any trust the client had earned. No decision
-        is returned: the request was already denied, and Coraza logs that.
+        is returned: the request was already denied, and the filter logs that.
         """
         self._enrich_event(event)
         event.status = int(status)
-        if not (event.coraza.blocked or event.coraza.listed_block):
-            event.coraza = CorazaSignal(blocked=True)
-        self.burst_tracker.score_and_update(event, effective_crs_score=CORAZA_HIT_SCORE)
+        self.burst_tracker.score_and_update(event, attack_score=ATTACK_HIT_SCORE)
         host_model = self.ueba_engine.store.get_host_model(event.host)
         self._handle_cohort_observation(event, host_model=host_model, had_bad_signal=True)
-        self._update_earned_trust(event, DecisionTier.BLOCK, effective_crs_score=CORAZA_HIT_SCORE)
+        self._update_earned_trust(event, DecisionTier.BLOCK, attack_signal=ATTACK_HIT_SCORE)
         self.upstream_blocked_total += 1
 
     def observe_response_body(
@@ -796,7 +703,6 @@ class MtawafPipeline:
         enforced, intended, risk_score, reasons, explain = self._finalize_decision(
             event,
             prev_route="",
-            crs_score=0.0,
             burst_score=0.0,
             ueba_score=0.0,
             payload_score=0.0,
@@ -813,7 +719,6 @@ class MtawafPipeline:
             tier=enforced,
             intended_tier=intended,
             risk_score=risk_score,
-            crs_score=0.0,
             burst_score=0.0,
             ueba_score=0.0,
             payload_score=0.0,
@@ -835,8 +740,6 @@ class MtawafPipeline:
             trace_id=event.trace_id,
             raw_path=event.path,
             raw_query=event.query,
-            coraza_rules=[r[0] for r in event.coraza.matched_rules],
-            coraza_matched_data=event.coraza.matched_data[0] if event.coraza.matched_data else "",
         )
 
     def process_event(self, event: RequestEvent) -> Decision:
@@ -850,66 +753,39 @@ class MtawafPipeline:
                 prev_route = prev_prof.last_route
 
         host_model = self.ueba_engine.store.get_host_model(event.host)
-        recent_4xx_rate, recent_crs_hits = self.burst_tracker.peek_stats(event.client_ip, event.ts)
         decompressed_body, dec_ok = self.protocol_engine.try_decompress_body(event)
-        emb_rs: list[Reason] = []
-        if (
-            self.embedded_coraza is not None
-            and self.embedded_coraza.enabled
-            and not (
-                event.coraza.evaluated
-                or event.coraza.total_score > 0
-                or event.coraza.matched_rules
-                or event.coraza.blocked
-                or event.coraza.listed_block
-            )
-        ):
-            cz_sig, _emb_status, emb_rs = self.embedded_coraza.evaluate(
-                event,
-                decompressed_body=decompressed_body,
-            )
-            event.coraza = cz_sig
+        _, body_rs = self.body_limits.evaluate(event, decompressed_body=decompressed_body)
         payload_score, payload_reasons, payload_inspected = self.payload_engine.score_detailed(
             event,
             body_override=decompressed_body,
-        )
-        crs_score, crs_reasons = self.crs_disambiguator.score(
-            event,
-            recent_4xx_rate=recent_4xx_rate,
-            recent_crs_hits=recent_crs_hits,
-            payload_ml_score=payload_score,
-            payload_ml_inspected=payload_inspected,
         )
         hard_p_req, soft_p_req, proto_req_reasons, had_env_dev_proc = self.protocol_engine.score_request(
             event,
             host_model,
             payload_score=payload_score,
-            crs_score=crs_score,
             decompressed_ok=dec_ok,
         )
         waf_body_sc = 0.0
-        if emb_rs:
-            proto_req_reasons = proto_req_reasons + emb_rs
-            waf_body_sc, emb_static_sc = self._split_embedded_reasons(emb_rs)
-            hard_p_req = max(hard_p_req, emb_static_sc)
-        eff_crs = self._compute_effective_crs(
+        if body_rs:
+            proto_req_reasons = proto_req_reasons + body_rs
+            waf_body_sc, body_soft_sc = self._split_body_limit_reasons(body_rs)
+            hard_p_req = max(hard_p_req, body_soft_sc)
+        attack_signal = self._compute_attack_signal(
             event,
-            crs_score=crs_score,
             payload_score=payload_score,
             hard_p=hard_p_req,
             soft_p=soft_p_req,
-            had_env_dev=bool(had_env_dev_proc),
         )
         if (
-            eff_crs == 0
+            attack_signal == 0
             and event.client_kind not in ("internal", "regular")
             and event.status in (401, 403, 404)
             and _RECON_PROBE_PATH_RE.search(event.path)
         ):
-            eff_crs = 4
+            attack_signal = 4
         burst_score, burst_reasons = self.burst_tracker.score_and_update(
             event,
-            effective_crs_score=eff_crs,
+            attack_score=attack_signal,
             host_5xx_rate=host_model.baseline_5xx_rate(),
         )
         ueba_score, ueba_reasons = self.ueba_engine.score_and_update(event, persist=True)
@@ -924,10 +800,7 @@ class MtawafPipeline:
         c_score, c_reasons = self.active_defense.check_canary_request(event)
         cm_hard, cm_soft, cm_reasons = self.active_defense.check_cohort_mitigation(event)
         had_bad = bool(
-            event.coraza.blocked
-            or event.coraza.listed_block
-            or crs_score >= self.cfg.alert_score_threshold
-            or payload_score >= self.cfg.alert_score_threshold
+            payload_score >= self.cfg.alert_score_threshold
             or burst_score >= self.cfg.alert_score_threshold
             or hard_p >= self.cfg.alert_score_threshold
         )
@@ -943,8 +816,7 @@ class MtawafPipeline:
         cap_score, cap_reasons = self.capability_tracker.score_request(event)
 
         reasons = (
-            crs_reasons
-            + burst_reasons
+            burst_reasons
             + payload_reasons
             + ueba_reasons
             + proto_req_reasons
@@ -958,7 +830,6 @@ class MtawafPipeline:
         enforced, intended, risk_score, reasons, explain = self._finalize_decision(
             event,
             prev_route=prev_route,
-            crs_score=crs_score,
             burst_score=burst_score,
             ueba_score=ueba_score,
             payload_score=payload_score,
@@ -975,7 +846,7 @@ class MtawafPipeline:
         eff_cfg = self.cfg.effective_for(event) if self.cfg.profiles else self.cfg
         if (
             intended == DecisionTier.STEP_UP
-            and max(crs_score, payload_score, hard_p, waf_body_sc, cap_score, ad_score, coh_hard) < eff_cfg.alert_score_threshold
+            and max(payload_score, hard_p, waf_body_sc, cap_score, ad_score, coh_hard) < eff_cfg.alert_score_threshold
             and self.active_defense.has_valid_clearance(event)
         ):
             explain["override"] = f"{intended.value} lifted to allow: valid step-up clearance"
@@ -993,10 +864,6 @@ class MtawafPipeline:
                 client_kind=event.client_kind,
                 actor_id=event.actor_id,
                 prev_route=prev_route,
-                coraza_total_score=int(event.coraza.total_score),
-                coraza_blocked=bool(event.coraza.blocked),
-                coraza_listed_block=bool(event.coraza.listed_block),
-                crs_score=crs_score,
                 burst_score=burst_score,
                 ueba_score=ueba_score,
                 payload_score=payload_score,
@@ -1009,11 +876,7 @@ class MtawafPipeline:
                 soft_cohort_score=coh_soft,
                 waf_body_score=waf_body_sc,
                 reasons=tuple((r.engine, r.code, float(r.score)) for r in reasons) if reasons else (),
-                is_benign=(
-                    event.status < 400
-                    and not (event.coraza.blocked or event.coraza.listed_block)
-                    and intended == DecisionTier.ALLOW
-                ),
+                is_benign=event.status < 400 and intended == DecisionTier.ALLOW,
                 enforced_tier=enforced.value,
                 intended_tier=intended.value,
             )
@@ -1024,13 +887,13 @@ class MtawafPipeline:
         # Learn benign route shapes online when clearly clean
         if intended == DecisionTier.ALLOW and event.status < 400:
             self.route_baselines.observe_benign(event)
-            if eff_crs == 0 and not is_static_asset(event.method, event.path, event.query):
+            if attack_signal == 0 and not is_static_asset(event.method, event.path, event.query):
                 self.backtest_gate.record_benign(event)
             if event.client_kind in ("internal", "regular") and event.extracted_resource_id:
                 n_ids = self.burst_tracker.distinct_route_ids(event.client_ip, event.route_template, event.ts)
                 if n_ids > 0:
                     self.route_baselines.observe_actor_route_ids(event.host, event.route_template, n_ids)
-        self._update_earned_trust(event, intended, effective_crs_score=eff_crs)
+        self._update_earned_trust(event, intended, attack_signal=attack_signal)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         self.total_events += 1
@@ -1046,7 +909,6 @@ class MtawafPipeline:
             tier=enforced,
             intended_tier=intended,
             risk_score=risk_score,
-            crs_score=crs_score,
             burst_score=burst_score,
             ueba_score=ueba_score,
             payload_score=payload_score,
@@ -1068,8 +930,6 @@ class MtawafPipeline:
             trace_id=event.trace_id,
             raw_path=event.path,
             raw_query=event.query,
-            coraza_rules=[r[0] for r in event.coraza.matched_rules],
-            coraza_matched_data=event.coraza.matched_data[0] if event.coraza.matched_data else "",
             capability_score=cap_score,
             active_defense_score=max(ad_score, coh_hard),
         )

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from pathlib import Path
 
-from mtawaf.adapters.coraza import CorazaCorrelator, group_coraza_lines, parse_ts
 from mtawaf.geo import GeoResolver
 from mtawaf.normalizer import extract_bearer_principal, extract_hashed_session_id, normalize_route, split_path_query
-from mtawaf.schema import EMPTY_CORAZA, CorazaSignal, RequestEvent
+from mtawaf.schema import RequestEvent
 
 try:
     import orjson as _orjson  # type: ignore
@@ -16,6 +16,30 @@ try:
     _json_loads = _orjson.loads
 except ImportError:
     _json_loads = json.loads
+
+
+def parse_ts(ts_val: str | float | int | None) -> float:
+    if ts_val is None:
+        return 0.0
+    if isinstance(ts_val, (int, float)):
+        return float(ts_val)
+    s = str(ts_val).strip()
+    if not s:
+        return 0.0
+    # Fast-path ISO-8601 timestamps without raising ValueError on float()
+    if len(s) >= 19 and s[4] == "-":
+        try:
+            return datetime.datetime.fromisoformat(s).timestamp()
+        except ValueError:
+            if s.endswith("Z"):
+                try:
+                    return datetime.datetime.fromisoformat(s[:-1] + "+00:00").timestamp()
+                except ValueError:
+                    pass
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
 
 
 def _first_non_empty(obj: dict, *keys: str, default: str = "") -> str:
@@ -130,22 +154,6 @@ def parse_envoy_record(obj: dict, geo: GeoResolver | None = None) -> RequestEven
     body_raw = get("body")
     body = str(body_raw) if body_raw not in (None, "", "-", "null") else ""
 
-    cd = get("coraza")
-    if isinstance(cd, dict):
-        coraza = CorazaSignal(
-            total_score=int(cd.get("total_score", 0)),
-            blocked=bool(cd.get("blocked", False)),
-            listed_block=bool(cd.get("listed_block", False)),
-            matched_rules=[tuple(r) for r in cd.get("matched_rules", [])],
-            tags=list(cd.get("tags", [])),
-            paranoia_levels=list(cd.get("paranoia_levels", [])),
-            matched_vars=list(cd.get("matched_vars", [])),
-            matched_data=list(cd.get("matched_data", [])),
-            body_errors=list(cd.get("body_errors", [])),
-        )
-    else:
-        coraza = EMPTY_CORAZA
-
     geo_info = geo.resolve(client_ip) if geo is not None else None
     return RequestEvent(
         ts=ts,
@@ -167,7 +175,6 @@ def parse_envoy_record(obj: dict, geo: GeoResolver | None = None) -> RequestEven
         request_id=request_id,
         headers=headers,
         body=body,
-        coraza=coraza,
         geo=geo_info,
         route_template=route_template,
         extracted_resource_id=extracted_id,
@@ -178,10 +185,9 @@ def parse_envoy_record(obj: dict, geo: GeoResolver | None = None) -> RequestEven
 
 def load_jsonl_events(
     access_path: str | Path,
-    coraza_path: str | Path | None = None,
     geo: GeoResolver | None = None,
 ) -> list[RequestEvent]:
-    """Load Envoy JSONL access logs and optionally correlate Coraza log lines."""
+    """Load Envoy JSONL access logs."""
     events: list[RequestEvent] = []
     with open(access_path, "rb") as fh:
         for line in fh:
@@ -190,21 +196,6 @@ def load_jsonl_events(
                 continue
             obj = _json_loads(s)
             events.append(parse_envoy_record(obj, geo=geo))
-
-    if coraza_path is not None and Path(coraza_path).exists():
-        raw_lines: list[tuple[str | float, str, str]] = []
-        with open(coraza_path, "rb") as cfh:
-            for line in cfh:
-                s = line.strip()
-                if not s:
-                    continue
-                if s.startswith(b"{"):
-                    obj = _json_loads(s)
-                    raw_lines.append((obj.get("_time") or obj.get("ts") or 0.0, obj.get("pod", "coraza"), obj.get("_msg") or obj.get("msg", "")))
-                else:
-                    raw_lines.append((0.0, "coraza", s.decode("utf-8", errors="replace")))
-        grouped = group_coraza_lines(raw_lines)
-        CorazaCorrelator(grouped).attach(events)
 
     events.sort(key=lambda e: e.ts)
     return events

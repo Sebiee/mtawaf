@@ -3,29 +3,16 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 
 import pytest
 
 from mtawaf.backtest import HistoricalBacktestGate, TrafficPredicate
 from mtawaf.engines.capability import CapabilityTracker
-from mtawaf.engines.embedded_coraza import EmbeddedCorazaEngine
 from mtawaf.ext_proc import ExtProcConfig, MtawafExtProcService
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig, combine_decision
-from mtawaf.schema import CorazaSignal, DecisionTier, GeoInfo, Reason, RequestEvent
-
-
-def _lib_available() -> bool:
-    for cand in (
-        os.environ.get("MTAWAF_LIBCORAZA_PATH", ""),
-        "/usr/local/lib/libcoraza_crs.so",
-        str(Path(__file__).resolve().parents[1] / "src" / "mtawaf" / "engines" / "libcoraza_crs.so"),
-    ):
-        if cand and Path(cand).is_file():
-            return True
-    return False
+from mtawaf.schema import DecisionTier, GeoInfo, Reason, RequestEvent
 
 
 def _sha256_id(seed: str) -> str:
@@ -38,19 +25,14 @@ def _sha256_id(seed: str) -> str:
 def test_presets_and_yaml_override_precedence(tmp_path: Path) -> None:
     p_perm = PolicyConfig(preset="permissive")
     assert p_perm.capability_mode("static_rules") == "enforce"
-    assert p_perm.capability_mode("crs") == "enforce"
     assert p_perm.capability_mode("payload_ml") == "shadow"
     assert p_perm.capability_mode("capability_bola") == "shadow"
     assert p_perm.capability_mode("cohort") == "shadow"
     assert p_perm.block_score_threshold == 0.90
-    assert p_perm.embedded_coraza["waf_bodies"] == "log"
-    assert p_perm.embedded_coraza["crs_block_threshold"] == 15
 
     p_bal = PolicyConfig(preset="balanced")
     assert p_bal.capability_mode("payload_ml") == "enforce"
     assert p_bal.block_score_threshold == 0.85
-    assert p_bal.embedded_coraza["waf_bodies"] == "reject"
-    assert p_bal.embedded_coraza["crs_block_threshold"] == 5
 
     p_str = PolicyConfig(preset="strict")
     assert p_str.block_score_threshold == 0.78
@@ -66,12 +48,9 @@ policy:
   capabilities:
     payload_ml: enforce
     ueba: "off"
-embedded_coraza:
-  enabled: false
-  waf_bodies: reject
-  crs_block_threshold: 10
-  crs_host_thresholds:
-    api.example.org: 20
+body_limits:
+  mode: reject
+  default_kib: 256
 """,
         encoding="utf-8",
     )
@@ -82,9 +61,8 @@ embedded_coraza:
     assert loaded.capability_mode("payload_ml") == "enforce"
     assert loaded.capability_mode("ueba") == "off"
     assert loaded.capability_mode("cohort") == "shadow"
-    assert loaded.embedded_coraza["waf_bodies"] == "reject"
-    assert loaded.embedded_coraza["crs_block_threshold"] == 10
-    assert loaded.embedded_coraza["crs_host_thresholds"] == {"api.example.org": 20}
+    assert loaded.body_limits["mode"] == "reject"
+    assert loaded.body_limits["default_kib"] == 256
 
     with pytest.raises(ValueError, match="Unknown policy preset"):
         PolicyConfig(preset="ultra")
@@ -102,7 +80,6 @@ def test_per_capability_enforcement_and_hot_reload(tmp_path: Path) -> None:
     enf, intended, risk = combine_decision(
         cfg,
         ev,
-        crs_score=0.0,
         burst_score=0.0,
         ueba_score=0.0,
         payload_score=0.95,
@@ -117,7 +94,6 @@ def test_per_capability_enforcement_and_hot_reload(tmp_path: Path) -> None:
     enf_su, int_su, _ = combine_decision(
         cfg_su,
         ev,
-        crs_score=0.0,
         burst_score=0.0,
         ueba_score=0.0,
         payload_score=0.95,
@@ -133,16 +109,15 @@ def test_per_capability_enforcement_and_hot_reload(tmp_path: Path) -> None:
         method="GET",
         host="app.example",
         path="/.env",
-        coraza=CorazaSignal(total_score=5, pl1_score=5, blocked=True, listed_block=True, matched_rules=[(10005, "env")], paranoia_levels=[1]),
     )
     enf_st, int_st, _ = combine_decision(
         cfg,
         ev_static,
-        crs_score=0.98,
         burst_score=0.0,
         ueba_score=0.0,
         payload_score=0.0,
-        reasons=[Reason(engine="crs_disambiguator", code="CORAZA_INLINE_BLOCK", score=0.98, detail="env", evidence={"r": 10005})],
+        protocol_score=0.98,
+        reasons=[Reason(engine="protocol", code="STATIC_PROBE_BLOCK", score=0.98, detail="env", evidence={"kind": "static_uri"})],
     )
     assert int_st == DecisionTier.BLOCK
     assert enf_st == DecisionTier.BLOCK
@@ -241,7 +216,7 @@ def test_fix_a_sequential_and_pure_404_scanners_still_caught() -> None:
     assert "CAPABILITY_UNSEEN_ID_ENUM" in blind_codes
 
 
-# --- 3. Fix B: Cohort Minimum Attacker Anchor & Suppressed-PL2 Backtest Recording ---
+# --- 3. Fix B: Cohort Minimum Attacker Anchor & Benign Backtest Recording ---
 
 
 def test_fix_b_unanchored_route_cohort_capped_at_alert_only() -> None:
@@ -284,7 +259,7 @@ def test_fix_b_unanchored_route_cohort_capped_at_alert_only() -> None:
     )
     assert pipe.active_defense.check_cohort_mitigation(reg_ev) == (0.0, 0.0, [])
 
-    # Benign page with suppressed PL2 noise (eff_crs == 0) is recorded in BacktestRingBuffer
+    # Benign regular page is recorded in BacktestRingBuffer
     pipe.process_event(
         RequestEvent(
             ts=110.0,
@@ -295,116 +270,6 @@ def test_fix_b_unanchored_route_cohort_capped_at_alert_only() -> None:
             query="id=42",
             status=200,
             client_kind="regular",
-            coraza=CorazaSignal(
-                total_score=5,
-                pl1_score=0,
-                blocked=False,
-                matched_rules=[(932236, "pl2")],
-                paranoia_levels=[2],
-                matched_vars=["ARGS_NAMES:id"],
-                matched_data=["id"],
-            ),
         )
     )
     assert pipe.backtest_gate.buffer.host_count(host) >= 1
-
-
-# --- 4. Fix C: Generic RFC 9113 Empty-Body 920180 Invariant ---
-
-
-@pytest.mark.skipif(not _lib_available(), reason="libcoraza_crs.so not built")
-def test_fix_c_empty_body_920180_stripped() -> None:
-    emb = EmbeddedCorazaEngine(
-        {
-            "enabled": True,
-            "max_paranoia": 2,
-            "waf_bodies": "log",
-            "crs_block_threshold": 15,
-            "crs_host_thresholds": {"strict-host.example.org": 10},
-        }
-    )
-    try:
-        for host, path in (
-            ("api.example.org", "/v1/auth"),
-            ("api.example.org", "/v1/auth/logout"),
-            ("api.example.org", "/v1/token-auth"),
-            ("any.example.org", "/arbitrary/empty-post"),
-        ):
-            ev = RequestEvent(
-                ts=1.0,
-                client_ip="203.0.113.20",
-                method="POST",
-                host=host,
-                path=path,
-                user_agent="Mozilla/5.0",
-                headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*", "Host": host},
-                body="",
-            )
-            sig, status, rs = emb.evaluate(ev)
-            assert status is None and not rs
-            assert 920180 not in {r[0] for r in sig.matched_rules}
-            assert sig.total_score == 0 and sig.blocked is False
-
-        # Non-empty body with Transfer-Encoding: chunked without Content-Length keeps 920180 active.
-        ev_te = RequestEvent(
-            ts=2.0,
-            client_ip="203.0.113.20",
-            method="POST",
-            host="any.example.org",
-            path="/arbitrary/chunked",
-            user_agent="Mozilla/5.0",
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*", "Host": "any.example.org", "Transfer-Encoding": "chunked"},
-            body="",
-        )
-        sig_te, _, _ = emb.evaluate(ev_te, total_raw_body_len=16)
-        assert sig_te.blocked is False  # pl1_score < 15 on default host
-        assert sig_te.pl1_score >= 0
-
-        # Host threshold override: SQLi score ~10 blocks on strict-host.example.org but not default threshold 15.
-        ev_sqli_def = RequestEvent(
-            ts=3.0,
-            client_ip="203.0.113.21",
-            method="GET",
-            host="default-host.example.org",
-            path="/search",
-            query="q=1'%20UNION%20SELECT%201,2--",
-            user_agent="Mozilla/5.0",
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*", "Host": "default-host.example.org"},
-        )
-        sig_def, _, _ = emb.evaluate(ev_sqli_def)
-        assert sig_def.pl1_score >= 10
-        ev_sqli_strict = RequestEvent(
-            ts=3.0,
-            client_ip="203.0.113.21",
-            method="GET",
-            host="strict-host.example.org",
-            path="/search",
-            query="q=1'%20UNION%20SELECT%201,2--",
-            user_agent="Mozilla/5.0",
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*", "Host": "strict-host.example.org"},
-        )
-        sig_str, _, _ = emb.evaluate(ev_sqli_strict)
-        assert sig_str.blocked is True
-
-        # Pre-evaluated clean CorazaSignal must NOT be re-evaluated by process_event.
-        pipe = MtawafPipeline(PolicyConfig(preset="permissive", embedded_coraza={"enabled": True, "max_paranoia": 2}))
-        try:
-            assert pipe.embedded_coraza is not None
-            ev_clean = RequestEvent(
-                ts=4.0,
-                client_ip="198.51.100.1",
-                method="GET",
-                host="default-host.example.org",
-                path="/health",
-                user_agent="Mozilla/5.0",
-                headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*", "Host": "default-host.example.org"},
-            )
-            ev_clean.coraza, _, _ = pipe.embedded_coraza.evaluate(ev_clean)
-            assert ev_clean.coraza.evaluated is True and ev_clean.coraza.total_score == 0
-            before = pipe.embedded_coraza.eval_count
-            pipe.process_event(ev_clean)
-            assert pipe.embedded_coraza.eval_count == before
-        finally:
-            pipe.close()
-    finally:
-        emb.close()

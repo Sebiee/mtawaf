@@ -1,13 +1,11 @@
-"""Tests for v0.6.4 universal canonicalization, WCP-class verifiers, and CRS/ML parity."""
+"""Tests for v0.6.4 universal canonicalization, WCP-class verifiers, and payload ML gating."""
 
 from __future__ import annotations
 
-from mtawaf.engines.crs_abuse import _can_arbitrate_pl1_syntax_fp, _is_notorious_pl2_fp
-from mtawaf.engines.embedded_coraza import EmbeddedCorazaEngine
 from mtawaf.engines.payload_ml import PayloadMlEngine
 from mtawaf.engines.payload_verifiers import verify_strict_zone_invariants
 from mtawaf.normalizer import canonicalize_leaf
-from mtawaf.schema import CorazaSignal, RequestEvent
+from mtawaf.schema import RequestEvent
 
 
 def test_overlong_utf8_iis_unicode_c0_hex_and_shell_var_canonicalization() -> None:
@@ -61,12 +59,11 @@ def test_payload_ml_too_clean_request_sets_verified_flag() -> None:
         host="app.example.org",
         path="/api/js/57961089",
         query="t=ip",
-        coraza=CorazaSignal(total_score=5, pl1_score=0, matched_rules=[(932236, "pl2")], paranoia_levels=[2], evaluated=True),
     )
     sc, rs, verified = eng.score_detailed(ev_clean)
     assert sc == 0.0 and rs == [] and verified is True
 
-    # Fast-skip clean request with zero query/body/CRS also returns verified=True
+    # Fast-skip clean request with zero query/body also returns verified=True
     ev_bare = RequestEvent(
         ts=1.0,
         client_ip="203.0.113.10",
@@ -78,110 +75,7 @@ def test_payload_ml_too_clean_request_sets_verified_flag() -> None:
     assert sc2 == 0.0 and rs2 == [] and verified2 is True
 
 
-def test_cookie_only_and_pl2_920230_and_graphql_921150_arbitration() -> None:
-    # Cookie-only PL2 noise on bodyless GET
-    ev_ck_pl2 = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.11",
-        method="GET",
-        host="shop.example.org",
-        path="/account",
-        headers={"Cookie": 'consent={"v":2,"ads":false}'},
-        coraza=CorazaSignal(
-            total_score=10,
-            pl1_score=0,
-            matched_rules=[(932236, "pl2"), (942440, "pl2")],
-            paranoia_levels=[2, 2],
-            matched_vars=["REQUEST_COOKIES:consent"],
-            evaluated=True,
-        ),
-    )
-    assert _is_notorious_pl2_fp(ev_ck_pl2, 0.001, True, 0) is True
-
-    # Cookie-only PL1 multi-rule cleared when Engine 3 < 0.004
-    ev_ck_pl1 = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.12",
-        method="GET",
-        host="shop.example.org",
-        path="/account",
-        headers={"Cookie": 'prefs={"lang":"en","tz":"UTC","theme":"light"}'},
-        coraza=CorazaSignal(
-            total_score=25,
-            pl1_score=25,
-            blocked=True,
-            matched_rules=[(942200, "pl1"), (942340, "pl1"), (942370, "pl1"), (942430, "pl1"), (942440, "pl1")],
-            paranoia_levels=[1, 1, 1, 1, 1],
-            matched_vars=["REQUEST_COOKIES:prefs"],
-            evaluated=True,
-        ),
-    )
-    assert _can_arbitrate_pl1_syntax_fp(ev_ck_pl1, 0.0005, True, 0) is True
-
-    # PL2 920230 double-encoded browser Client-Hints on analytics GET
-    ev_920230 = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.13",
-        method="GET",
-        host="analytics.example.org",
-        path="/g/collect",
-        query="v=2&uab=Google%2520Chrome",
-        coraza=CorazaSignal(
-            total_score=5,
-            pl1_score=0,
-            matched_rules=[(920230, "pl2")],
-            paranoia_levels=[2],
-            matched_vars=["ARGS_GET:uab"],
-            evaluated=True,
-        ),
-    )
-    assert _is_notorious_pl2_fp(ev_920230, 0.0002, True, 0) is True
-
-    # Benign GraphQL GET with 921150
-    ev_gql = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.14",
-        method="GET",
-        host="shop.example.org",
-        path="/graphql",
-        query="query=query+GetConfig+%7B+config+%7B+siteName+%7D+%7D",
-        coraza=CorazaSignal(
-            total_score=10,
-            pl1_score=10,
-            blocked=True,
-            matched_rules=[(921150, "pl1"), (942430, "pl2")],
-            paranoia_levels=[1, 2],
-            matched_vars=["ARGS_GET:query"],
-            evaluated=True,
-        ),
-    )
-    assert _can_arbitrate_pl1_syntax_fp(ev_gql, 0.0005, True, 0) is True
-
-
-def test_embedded_coraza_cms_probe_rules_gated() -> None:
-    # Without loading the .so, test _check_static_blocklist directly
-    eng_off = object.__new__(EmbeddedCorazaEngine)
-    eng_off.static_blocklist = True
-    eng_off.block_cms_probes = False
-    ev_wp = RequestEvent(ts=1.0, client_ip="203.0.113.20", method="GET", host="blog.example.org", path="/wp-content/uploads/a.jpg")
-    ev_pma = RequestEvent(ts=1.0, client_ip="203.0.113.20", method="GET", host="ops.example.org", path="/phpmyadmin/")
-    ev_env = RequestEvent(ts=1.0, client_ip="203.0.113.20", method="GET", host="app.example.org", path="/.env")
-
-    assert eng_off._check_static_blocklist(ev_wp, ev_wp.path) is None
-    assert eng_off._check_static_blocklist(ev_pma, ev_pma.path) is None
-    assert eng_off._check_static_blocklist(ev_env, ev_env.path) is not None
-
-    eng_on = object.__new__(EmbeddedCorazaEngine)
-    eng_on.static_blocklist = True
-    eng_on.block_cms_probes = True
-    hit_wp = eng_on._check_static_blocklist(ev_wp, ev_wp.path)
-    hit_pma = eng_on._check_static_blocklist(ev_pma, ev_pma.path)
-    assert hit_wp is not None and hit_wp[0].matched_rules[0][0] == 10003
-    assert hit_pma is not None and hit_pma[0].matched_rules[0][0] == 10009
-
-
-def test_extract_payload_leaves_preserves_overlong_and_malformed_port_safe() -> None:
-    from mtawaf.engines.crs_abuse import _is_high_signal_pl2_tp
+def test_extract_payload_leaves_preserves_overlong_and_shellshock_confirmed() -> None:
     from mtawaf.normalizer import extract_payload_leaves
 
     for pat in (
@@ -196,27 +90,5 @@ def test_extract_payload_leaves_preserves_overlong_and_malformed_port_safe() -> 
         pvals = [v for z, v in extract_payload_leaves(ev_post) if z == "ARGS_POST:p"]
         assert pvals and "\ufffd" not in pvals[0], f"POST replacement char leak for {pat}: {pvals}"
 
-    # Malformed UTF-7 port must never raise ValueError in _is_high_signal_pl2_tp
-    ev_bad_port = RequestEvent(
-        ts=1.0,
-        client_ip="192.0.2.2",
-        method="GET",
-        host="app.example.org",
-        path="/",
-        query="p=http://evil.test:1337+ACI/x",
-        coraza=CorazaSignal(total_score=5, pl1_score=0, matched_rules=[(931130, "pl2")], paranoia_levels=[2], matched_data=["http://evil.test:1337+ACI/x"], evaluated=True),
-    )
-    assert _is_high_signal_pl2_tp(ev_bad_port, 0.0) == 0.72
-
-    # Shellshock must be confirmed by verifier and never arbitrated by CRS PL1 syntax fallback
+    # Shellshock must be confirmed by the verifier
     assert verify_strict_zone_invariants("ARGS_GET:p", "() { :; }; /bin/eject").action == "confirm_attack"
-    ev_sh = RequestEvent(
-        ts=1.0,
-        client_ip="192.0.2.3",
-        method="GET",
-        host="app.example.org",
-        path="/",
-        query="p=()%20%7B%20:%3B%20%7D%3B%20echo%20hi",
-        coraza=CorazaSignal(total_score=5, pl1_score=5, blocked=True, matched_rules=[(932171, "pl1")], paranoia_levels=[1], evaluated=True),
-    )
-    assert _can_arbitrate_pl1_syntax_fp(ev_sh, 0.001, True, 0) is False

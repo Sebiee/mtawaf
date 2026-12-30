@@ -17,39 +17,25 @@ from typing import Any, Iterator, TextIO
 import grpc
 import yaml
 
-from mtawaf.adapters.coraza import parse_coraza_line
 from mtawaf.adapters.envoy_jsonl import parse_envoy_record
-from mtawaf.adapters.victorialogs import VictoriaLogsClient, format_vl_ts
 from mtawaf.backtest import dry_run_policy_change
 from mtawaf.engines.active_defense import ActiveDefenseEngine
-from mtawaf.engines.crs_abuse import CORAZA_HIT_SCORE, prepare_crs_model_reload
-from mtawaf.engines.embedded_coraza import _strip_large_binary_multipart
+from mtawaf.engines.body_limits import strip_large_binary_multipart
 from mtawaf.engines.payload_ml import prepare_payload_model_reload
 from mtawaf.ext_proc_proto import (
     extract_headers_map,
     extract_struct_attrs,
     get_ext_proc_types,
     make_header_mutation,
-    struct_to_dict,
 )
-from mtawaf.normalizer import decode_http_body, is_static_asset, normalize_route
+from mtawaf.normalizer import decode_http_body, is_static_asset
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig, compute_bundle_sha256, list_override_files, load_merged_config_dict, resolve_overrides_dir
-from mtawaf.schema import CorazaSignal, Decision, DecisionTier, RequestEvent
+from mtawaf.schema import Decision, DecisionTier, RequestEvent
 from mtawaf.shadow import TIER_ORDER
 from mtawaf.sidecar import create_server
 
 VALID_RELOAD_DRY_RUN_MODES: frozenset[str] = frozenset({"off", "log", "enforce"})
-
-CORAZA_INTERNAL_HEADERS: tuple[str, ...] = (
-    "x-coraza-score",
-    "x-coraza-rules",
-    "x-coraza-tags",
-    "x-coraza-pl",
-    "x-coraza-blocked",
-    "x-coraza-matched-data",
-)
-
 
 def _ep_log(msg: str, verbose: bool = True, level: str = "info") -> None:
     if verbose:
@@ -72,102 +58,6 @@ def _extract_trace_id(headers: dict[str, str]) -> str:
     return ""
 
 
-def _parse_int_csv(val: str) -> list[int]:
-    out: list[int] = []
-    for part in val.split(","):
-        p = part.strip()
-        if p.isdigit():
-            out.append(int(p))
-    return out
-
-
-def parse_coraza_from_ext_proc(
-    headers: dict[str, str],
-    metadata_context: Any = None,
-    *,
-    trust_headers: bool = True,
-) -> CorazaSignal:
-    """Extract Coraza rule IDs, score, tags, and PL from inline headers or Envoy dynamic metadata."""
-    total_score = 0
-    blocked = False
-    listed_block = False
-    matched_rules: list[tuple[int, str]] = []
-    tags: list[str] = []
-    paranoia_levels: list[int] = []
-    matched_data: list[str] = []
-
-    if trust_headers:
-        raw_score = headers.get("x-coraza-score", "").strip()
-        if raw_score.isdigit():
-            total_score = max(total_score, int(raw_score))
-
-        raw_blocked = headers.get("x-coraza-blocked", "").strip().lower()
-        if raw_blocked in {"1", "true", "yes"}:
-            blocked = True
-
-        raw_rules = headers.get("x-coraza-rules", "").strip()
-        if raw_rules:
-            for rid in _parse_int_csv(raw_rules):
-                if (900000 <= rid < 910000) or rid >= 949000 or rid == 10100:
-                    continue
-                matched_rules.append((rid, f"crs-{rid}"))
-                if 10001 <= rid < 10100:
-                    listed_block = True
-                    blocked = True
-                elif 10110 <= rid < 10200:
-                    blocked = True
-
-        raw_pl = headers.get("x-coraza-pl", "").strip()
-        if raw_pl:
-            paranoia_levels.extend(_parse_int_csv(raw_pl))
-
-        raw_tags = headers.get("x-coraza-tags", "").strip()
-        if raw_tags:
-            tags.extend(t.strip() for t in raw_tags.split(",") if t.strip())
-
-        raw_data = headers.get("x-coraza-matched-data", "").strip()
-        if raw_data:
-            matched_data.append(raw_data)
-
-    # Also read Envoy dynamic metadata namespaces if populated by WAF filter
-    filter_meta = getattr(metadata_context, "filter_metadata", None) if metadata_context is not None else None
-    if filter_meta:
-        for ns in ("io.builtonenvoy.waf", "coraza", "mtawaf.coraza"):
-            st = filter_meta.get(ns)
-            if st is None:
-                continue
-            md = struct_to_dict(st)
-            if "score" in md and isinstance(md["score"], (int, float)):
-                total_score = max(total_score, int(md["score"]))
-            if md.get("blocked") or md.get("block_phase"):
-                blocked = True
-            br = md.get("block_rule")
-            if isinstance(br, (int, float)) or (isinstance(br, str) and br.isdigit()):
-                rid = int(br)
-                if all(r != rid for r, _ in matched_rules):
-                    matched_rules.append((rid, f"crs-{rid}"))
-            if isinstance(md.get("rules"), list):
-                for item in md["rules"]:
-                    if isinstance(item, (int, float)) or (isinstance(item, str) and str(item).isdigit()):
-                        rid = int(item)
-                        if all(r != rid for r, _ in matched_rules):
-                            matched_rules.append((rid, f"crs-{rid}"))
-
-    evaluated = bool(trust_headers and "x-coraza-score" in headers) or bool(
-        total_score > 0 or matched_rules or blocked or listed_block
-    )
-    return CorazaSignal(
-        total_score=total_score,
-        blocked=blocked,
-        listed_block=listed_block,
-        matched_rules=matched_rules,
-        tags=tags,
-        paranoia_levels=paranoia_levels,
-        matched_data=matched_data,
-        evaluated=evaluated,
-    )
-
-
 @dataclass
 class ExtProcConfig:
     """Configuration for Envoy External Processor gRPC sidecar."""
@@ -180,8 +70,6 @@ class ExtProcConfig:
     max_body_bytes: int = 16_384
     inspect_response_body: bool = False
     max_response_body_bytes: int = 16_384
-    trust_coraza_headers: bool = True
-    strip_coraza_headers: bool = True
     inject_risk_headers: bool = True
     step_up_redirect_url: str | None = None
     min_emit_tier: str = "alert"
@@ -190,22 +78,13 @@ class ExtProcConfig:
     emit_stdout: bool = True
     wal_checkpoint_every: int = 5000
 
-    # Optional Coraza-only VictoriaLogs background feeder (Option B)
-    coraza_vl_url: str | None = None
-    coraza_vl_tenant: int = 0
-    coraza_vl_poll_sec: float = 5.0
-    coraza_vl_query: str = 'k8s.namespace.name:=gateway k8s.container.name:=envoy "Coraza:"'
-    coraza_vl_public_only: bool = False
-    coraza_vl_public_pod_filter: str = "k8s.pod.name:public*"
-
-    # A stream that starts at response_headers was answered by a filter before ext_proc
-    # (the Coraza WASM filter): its request never reached mtawaf. With these statuses
-    # (Coraza's deny statuses) it is recorded as a request the WAF blocked, rebuilt from
-    # the request.* response attributes Envoy sends with it.
+    # A stream that starts at response_headers was answered by a filter before ext_proc:
+    # its request never reached mtawaf. With these statuses it is recorded as a blocked
+    # request, rebuilt from the request.* response attributes Envoy sends with it.
     upstream_block_statuses: tuple[int, ...] = (400, 403, 405, 406, 413, 415)
-    # When Coraza denies during the request-body phase, ext_proc already saw request_headers
-    # (so event is not None, req_evaluated is False). Only Coraza's body-deny statuses count
-    # here so normal upstream app 400/403 responses are never miscounted as WAF blocks.
+    # When a filter before ext_proc denies during the request-body phase, ext_proc already saw
+    # request_headers (so event is not None, req_evaluated is False). Only body-deny statuses
+    # count here so normal upstream app 400/403 responses are never miscounted as blocks.
     body_block_statuses: tuple[int, ...] = (406, 413)
     config_reload_interval_sec: float = 5.0
     reload_dry_run_mode: str = "log"  # "off" | "log" | "enforce"
@@ -290,7 +169,6 @@ class MtawafExtProcService:
         self.blocked_total: int = 0
         self.throttled_total: int = 0
         self.step_up_total: int = 0
-        self.coraza_inline_total: int = 0
         self.findings_emitted_total: int = 0
         self.errors_total: int = 0
         self.response_only_total: int = 0
@@ -325,16 +203,13 @@ class MtawafExtProcService:
             "# HELP mtawaf_ext_proc_step_up_total Requests marked with X-Risk-Action: step_up_mfa",
             "# TYPE mtawaf_ext_proc_step_up_total counter",
             f"mtawaf_ext_proc_step_up_total {self.step_up_total}",
-            "# HELP mtawaf_ext_proc_coraza_inline_total Requests carrying inline Coraza signals",
-            "# TYPE mtawaf_ext_proc_coraza_inline_total counter",
-            f"mtawaf_ext_proc_coraza_inline_total {self.coraza_inline_total}",
             "# HELP mtawaf_ext_proc_findings_emitted_total Findings emitted above min_emit_tier",
             "# TYPE mtawaf_ext_proc_findings_emitted_total counter",
             f"mtawaf_ext_proc_findings_emitted_total {self.findings_emitted_total}",
             "# HELP mtawaf_ext_proc_response_only_total Streams that started at response headers (answered before ext_proc)",
             "# TYPE mtawaf_ext_proc_response_only_total counter",
             f"mtawaf_ext_proc_response_only_total {self.response_only_total}",
-            "# HELP mtawaf_ext_proc_upstream_blocked_total Requests the WAF before ext_proc blocked, recorded against their client",
+            "# HELP mtawaf_ext_proc_upstream_blocked_total Requests a filter before ext_proc blocked, recorded against their client",
             "# TYPE mtawaf_ext_proc_upstream_blocked_total counter",
             f"mtawaf_ext_proc_upstream_blocked_total {self.pipeline.upstream_blocked_total}",
             "# HELP mtawaf_ext_proc_errors_total Unhandled errors in ext_proc stream processing",
@@ -390,8 +265,6 @@ class MtawafExtProcService:
             with self._lock:
                 cur_pol = self.pipeline.cfg
                 cur_payload_eng = self.pipeline.payload_engine
-                cur_crs_dir = self.pipeline._crs_model_dir
-                live_baselines = self.pipeline.route_baselines
                 dr_mode = self.cfg.reload_dry_run_mode.strip().lower()
                 max_esc = int(self.cfg.reload_max_benign_escalations)
                 history_snaps = self.pipeline.decision_history.snapshot() if dr_mode != "off" else []
@@ -419,25 +292,18 @@ class MtawafExtProcService:
             _, prep_payload_model, prep_p_path, prep_p_sig = prepare_payload_model_reload(
                 cur_payload_eng, new_pol.payload_ml
             )
-            crs_changed, prep_crs_dis, prep_crs_dir = prepare_crs_model_reload(
-                cur_crs_dir, new_pol.crs_abuse, live_baselines
-            )
 
             with self._lock:
                 self.pipeline.reload_config(
                     new_pol,
                     prepared_payload_model=prep_payload_model,
                     prepared_payload_meta=(prep_p_path, prep_p_sig),
-                    prepared_crs_disambiguator=prep_crs_dis if crs_changed else None,
-                    prepared_crs_dir=prep_crs_dir if crs_changed else None,
                 )
                 self.cfg.max_body_bytes = new_ep.max_body_bytes
                 self.cfg.inspect_response_body = new_ep.inspect_response_body
                 self.cfg.max_response_body_bytes = new_ep.max_response_body_bytes
                 self.cfg.min_emit_tier = new_ep.min_emit_tier
                 self.cfg.output_format = new_ep.output_format
-                self.cfg.trust_coraza_headers = new_ep.trust_coraza_headers
-                self.cfg.strip_coraza_headers = new_ep.strip_coraza_headers
                 self.cfg.inject_risk_headers = new_ep.inject_risk_headers
                 self.cfg.config_reload_interval_sec = new_ep.config_reload_interval_sec
                 self.cfg.reload_dry_run_mode = new_ep.reload_dry_run_mode
@@ -483,14 +349,7 @@ class MtawafExtProcService:
             or headers.get("x-envoy-external-address")
             or headers.get("x-forwarded-for", "0.0.0.0")
         )
-        coraza = parse_coraza_from_ext_proc(
-            headers,
-            getattr(req, "metadata_context", None),
-            trust_headers=self.cfg.trust_coraza_headers,
-        )
-        if coraza.total_score > 0 or coraza.matched_rules or coraza.blocked:
-            self.coraza_inline_total += 1
-        return self._event_from_headers(headers, src_ip, coraza)
+        return self._event_from_headers(headers, src_ip)
 
     def _build_event_from_response_attrs(self, req: Any, http_headers: Any) -> RequestEvent | None:
         """Rebuild the request of a response-only stream from Envoy's request.* response attributes.
@@ -510,9 +369,9 @@ class MtawafExtProcService:
             "user-agent": str(a.get("request.useragent") or ""),
             "x-request-id": str(a.get("request.id") or ""),
         }
-        return self._event_from_headers(headers, src_ip, CorazaSignal(blocked=True))
+        return self._event_from_headers(headers, src_ip)
 
-    def _event_from_headers(self, headers: dict[str, str], src_ip: str, coraza: CorazaSignal) -> RequestEvent:
+    def _event_from_headers(self, headers: dict[str, str], src_ip: str) -> RequestEvent:
         if ":" in src_ip and "." in src_ip and src_ip.rsplit(":", 1)[1].isdigit():
             src_ip = src_ip.rsplit(":", 1)[0]
         ev = parse_envoy_record(
@@ -530,16 +389,12 @@ class MtawafExtProcService:
             },
             geo=self.pipeline.geo,
         )
-        ev.coraza = coraza
         ev.trace_id = _extract_trace_id(headers)
         return ev
 
     def _remove_header_list(self) -> list[str]:
         # x-tls-ja4: set by the gateway for mtawaf alone (the client's TLS fingerprint).
-        rem = ["x-risk-action", "x-tls-ja4"]
-        if self.cfg.strip_coraza_headers:
-            rem.extend(CORAZA_INTERNAL_HEADERS)
-        return rem
+        return ["x-risk-action", "x-tls-ja4"]
 
     def _set_header_dict(self, dec: Decision) -> dict[str, str]:
         hdrs: dict[str, str] = {}
@@ -587,8 +442,6 @@ class MtawafExtProcService:
                 status_code, msg = 405, "Method Not Allowed"
             elif "STATIC_UNSUPPORTED_ENCODING" in codes:
                 status_code, msg = 415, "Unsupported Media Type"
-            elif event is not None and event.coraza.listed_block:
-                status_code, msg = 406, "Not Acceptable"
             else:
                 status_code = int(self.cfg.block_status_code)
                 msg = "Not Acceptable" if status_code == 406 else "Forbidden by mtawaf"
@@ -701,13 +554,13 @@ class MtawafExtProcService:
 
                     if not has_body:
                         t_pre = time.perf_counter()
-                        d_b, d_ok, p_sc, p_rs, p_ins, _, e_rs = self.pipeline.precompute_request_signals(event)
+                        d_b, d_ok, p_sc, p_rs, p_ins, _, b_rs = self.pipeline.precompute_request_signals(event)
                         pre_ms = (time.perf_counter() - t_pre) * 1000.0
                         with self._lock:
                             dec = self.pipeline.evaluate_request(
                                 event,
                                 precomputed_payload=(d_b, d_ok, p_sc, p_rs, p_ins),
-                                embedded_reasons=e_rs,
+                                body_limit_reasons=b_rs,
                                 precompute_ms=pre_ms,
                             )
                             last_intended_tier = dec.intended_tier
@@ -747,27 +600,23 @@ class MtawafExtProcService:
                 elif kind == "request_body":
                     rb = req.request_body
                     if event is not None and not req_evaluated:
-                        emb_cz = self.pipeline.embedded_coraza
-                        emb_on = emb_cz is not None and emb_cz.enabled
-                        buf_cap = (
-                            emb_cz.stream_buffer_limit_bytes(event, self.cfg.max_body_bytes)
-                            if (emb_on and emb_cz is not None)
-                            else self.cfg.max_body_bytes
-                        )
+                        body_limits = self.pipeline.body_limits
+                        limits_on = body_limits.mode != "off"
+                        buf_cap = body_limits.stream_buffer_limit_bytes(event, self.cfg.max_body_bytes)
                         if rb.body:
                             total_raw_body_len += len(rb.body)
                             if body_len < buf_cap:
                                 take = rb.body[: buf_cap - body_len]
                                 body_chunks.append(take)
                                 body_len += len(take)
-                        ready_to_eval = rb.end_of_stream or ((not emb_on) and body_len >= self.cfg.max_body_bytes)
+                        ready_to_eval = rb.end_of_stream or ((not limits_on) and body_len >= self.cfg.max_body_bytes)
                         if ready_to_eval:
                             raw_all = b"".join(body_chunks)
                             event.raw_body = raw_all
                             ct_hdr = event.headers.get("content-type", "")
                             decode_raw = raw_all
                             if len(raw_all) > self.cfg.max_body_bytes and "multipart/form-data" in ct_hdr.lower():
-                                decode_raw, _ = _strip_large_binary_multipart(raw_all, ct_hdr)
+                                decode_raw, _ = strip_large_binary_multipart(raw_all, ct_hdr)
                             event.body = decode_http_body(decode_raw[: self.cfg.max_body_bytes], ct_hdr)
                             ad = self.pipeline.active_defense
                             if (
@@ -808,7 +657,7 @@ class MtawafExtProcService:
                                 return
 
                             t_pre = time.perf_counter()
-                            d_b, d_ok, p_sc, p_rs, p_ins, _, e_rs = self.pipeline.precompute_request_signals(
+                            d_b, d_ok, p_sc, p_rs, p_ins, _, b_rs = self.pipeline.precompute_request_signals(
                                 event,
                                 total_raw_body_len=total_raw_body_len,
                             )
@@ -817,7 +666,7 @@ class MtawafExtProcService:
                                 dec = self.pipeline.evaluate_request(
                                     event,
                                     precomputed_payload=(d_b, d_ok, p_sc, p_rs, p_ins),
-                                    embedded_reasons=e_rs,
+                                    body_limit_reasons=b_rs,
                                     precompute_ms=pre_ms,
                                 )
                                 last_intended_tier = dec.intended_tier
@@ -835,9 +684,9 @@ class MtawafExtProcService:
                 elif kind == "response_headers":
                     rh = req.response_headers
                     if event is None:
-                        # Answered by a filter before ext_proc (Coraza): the request never
-                        # reached mtawaf. Count it against its client so blocked probing
-                        # still shapes that client's reputation; Coraza logs the block
+                        # Answered by a filter before ext_proc: the request never reached
+                        # mtawaf. Count it against its client so blocked probing still
+                        # shapes that client's reputation; the filter logs the block
                         # itself, so no finding is emitted for it.
                         self.response_only_total += 1
                         raw_status = extract_headers_map(rh.headers).get(":status", "")
@@ -858,7 +707,7 @@ class MtawafExtProcService:
                             yield t["ProcessingResponse"](response_headers=t["HeadersResponse"]())
                             continue
                         if not req_evaluated:
-                            d_b, d_ok, p_sc, p_rs, p_ins, _, e_rs = self.pipeline.precompute_request_signals(
+                            d_b, d_ok, p_sc, p_rs, p_ins, _, b_rs = self.pipeline.precompute_request_signals(
                                 event,
                                 total_raw_body_len=total_raw_body_len if total_raw_body_len > 0 else None,
                             )
@@ -866,7 +715,7 @@ class MtawafExtProcService:
                                 dec_req = self.pipeline.evaluate_request(
                                     event,
                                     precomputed_payload=(d_b, d_ok, p_sc, p_rs, p_ins),
-                                    embedded_reasons=e_rs,
+                                    body_limit_reasons=b_rs,
                                 )
                                 self.requests_total += 1
                                 self._emit_finding(dec_req)
@@ -981,59 +830,6 @@ class MtawafExtProcService:
                 self._findings_fh = None
 
 
-class CorazaLogFeeder:
-    """Optional background feeder reading ONLY Coraza warning logs from VictoriaLogs (Option B)."""
-
-    def __init__(self, pipeline: MtawafPipeline, cfg: ExtProcConfig, lock: threading.RLock) -> None:
-        assert cfg.coraza_vl_url
-        self.pipeline = pipeline
-        self.cfg = cfg
-        self._lock = lock
-        self._stop = threading.Event()
-        self._client = VictoriaLogsClient(url=cfg.coraza_vl_url, verbose=cfg.verbose)
-        self._watermark = time.time() - cfg.coraza_vl_poll_sec
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, daemon=True, name="mtawaf-coraza-feeder")
-        self._thread.start()
-
-    def _run(self) -> None:
-        pod_filter = f" {self.cfg.coraza_vl_public_pod_filter}" if self.cfg.coraza_vl_public_only and self.cfg.coraza_vl_public_pod_filter else ""
-        while not self._stop.is_set():
-            now = time.time()
-            end_ts = now - 2.0
-            if end_ts > self._watermark:
-                q = (
-                    f"_time:[{format_vl_ts(self._watermark - 2.0)}, {format_vl_ts(end_ts)}] "
-                    f"{self.cfg.coraza_vl_query}{pod_filter} | fields _time, _msg"
-                )
-                try:
-                    for row in self._client.query_stream(self.cfg.coraza_vl_tenant, q):
-                        parsed = parse_coraza_line(row.get("_msg", ""))
-                        if not parsed:
-                            continue
-                        ip = parsed.get("client_ip", "")
-                        if not ip:
-                            continue
-                        route, _ = normalize_route(parsed.get("uri", "/"))
-                        rid = int(parsed.get("rule_id", 0))
-                        score = CORAZA_HIT_SCORE if rid >= 900000 else 0
-                        if score > 0:
-                            with self._lock:
-                                self.pipeline.burst_tracker.record_coraza_signal(ip, end_ts, route, score)
-                    self._watermark = end_ts
-                except Exception as exc:
-                    _ep_log(f"Coraza feeder error: {exc}", self.cfg.verbose, level="warn")
-            self._stop.wait(timeout=max(1.0, self.cfg.coraza_vl_poll_sec))
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-        self._client.close()
-
-
 def create_ext_proc_grpc_server(
     service: MtawafExtProcService,
     host: str = "0.0.0.0",
@@ -1142,12 +938,6 @@ def run_ext_proc_server(
         http_thread.start()
         _ep_log(f"Metrics/health listening on http://{cfg.metrics_host}:{cfg.metrics_port}", cfg.verbose)
 
-    feeder = None
-    if cfg.coraza_vl_url:
-        feeder = CorazaLogFeeder(pipeline, cfg, service._lock)
-        feeder.start()
-        _ep_log(f"Coraza log feeder active against {cfg.coraza_vl_url}", cfg.verbose)
-
     cfg_p = Path(config_path) if config_path else None
     last_watch_tok: tuple[str, str, str] = ("", "", "")
     if cfg_p is not None and cfg_p.is_file():
@@ -1197,8 +987,6 @@ def run_ext_proc_server(
                 signal.signal(signal.SIGTERM, prev_term)
             if prev_hup is not None and hasattr(signal, "SIGHUP"):
                 signal.signal(signal.SIGHUP, prev_hup)
-        if feeder is not None:
-            feeder.stop()
         grpc_srv.stop(grace=2.0).wait()
         if http_srv is not None:
             http_srv.shutdown()

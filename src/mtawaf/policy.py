@@ -1,4 +1,4 @@
-"""Tiered decision policy combining CRS, burst abuse, payload ML, UEBA, and narrow exceptions."""
+"""Tiered decision policy combining burst abuse, payload ML, protocol, UEBA, and narrow exceptions."""
 
 from __future__ import annotations
 
@@ -26,11 +26,11 @@ KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset({
     "shadow",
     "victorialogs",
     "geo",
-    "crs_abuse",
+    "burst_abuse",
     "ueba",
     "payload_ml",
     "protocol",
-    "embedded_coraza",
+    "body_limits",
     "capability",
     "active_defense",
     "cohort",
@@ -385,7 +385,9 @@ def load_merged_config_dict(
     overrides_dir: str | Path | None = None,
     strict: bool = False,
 ) -> tuple[dict[str, Any], str, list[Path]]:
-    """Load base YAML + sorted overrides.d/*.yaml, returning (merged_dict, bundle_sha256, override_files)."""
+    """Load base YAML + sorted overrides.d/*.yaml, returning (merged_dict, bundle_sha256, override_files).
+
+    Unknown top-level sections are ignored (a retired section must never stop a reload)."""
     cfg_p = Path(config_path)
     base_bytes = cfg_p.read_bytes()
     raw_base = yaml.safe_load(base_bytes.decode("utf-8"))
@@ -393,10 +395,6 @@ def load_merged_config_dict(
         raw_base = {}
     if not isinstance(raw_base, dict):
         raise ValueError(f"{cfg_p}: top-level YAML must be a mapping")
-    if strict:
-        unknown = sorted(set(raw_base.keys()) - KNOWN_TOP_LEVEL_KEYS)
-        if unknown:
-            raise ValueError(f"{cfg_p}: unknown top-level config key(s): {', '.join(unknown)}")
 
     od = resolve_overrides_dir(cfg_p, raw_base, overrides_dir)
     if overrides_dir is not None and (od is None or not od.is_dir()):
@@ -441,10 +439,6 @@ def load_merged_config_dict(
             continue
         if not isinstance(ov, dict):
             raise ValueError(f"{fp}: override YAML must be a mapping")
-        if strict:
-            unknown = sorted(set(ov.keys()) - KNOWN_TOP_LEVEL_KEYS)
-            if unknown:
-                raise ValueError(f"{fp}: unknown top-level config key(s): {', '.join(unknown)}")
         ov_copy = dict(ov)
         if "exceptions" in ov_copy:
             if not isinstance(ov_copy["exceptions"], list):
@@ -478,8 +472,6 @@ def load_merged_config_dict(
 CAPABILITY_MODES: frozenset[str] = frozenset({"off", "shadow", "step_up", "enforce"})
 CAPABILITY_KEYS: tuple[str, ...] = (
     "static_rules",
-    "crs",
-    "crs_disambiguator",
     "burst_abuse",
     "protocol",
     "payload_ml",
@@ -499,8 +491,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
     "permissive": {
         "capabilities": {
             "static_rules": "enforce",
-            "crs": "enforce",
-            "crs_disambiguator": "shadow",
             "burst_abuse": "shadow",
             "protocol": "shadow",
             "payload_ml": "shadow",
@@ -517,10 +507,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
             "watch_score_threshold": 0.22,
         },
         "allow_single_ueba_block": False,
-        "embedded_coraza": {
-            "waf_bodies": "log",
-            "crs_block_threshold": 15,
-        },
     },
     "balanced": {
         "capabilities": {k: "enforce" for k in CAPABILITY_KEYS},
@@ -532,10 +518,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
             "watch_score_threshold": 0.22,
         },
         "allow_single_ueba_block": False,
-        "embedded_coraza": {
-            "waf_bodies": "reject",
-            "crs_block_threshold": 5,
-        },
     },
     "strict": {
         "capabilities": {k: "enforce" for k in CAPABILITY_KEYS},
@@ -547,10 +529,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
             "watch_score_threshold": 0.18,
         },
         "allow_single_ueba_block": True,
-        "embedded_coraza": {
-            "waf_bodies": "reject",
-            "crs_block_threshold": 5,
-        },
     },
 }
 _TIER_RANK: dict[DecisionTier, int] = {
@@ -574,9 +552,7 @@ def reason_capability_key(reason: Reason) -> str:
     if reason.code in _STATIC_REASON_CODES:
         return "static_rules"
     if reason.code in _WAF_BODY_REASON_CODES:
-        return "crs"
-    if reason.code == "CORAZA_INLINE_BLOCK":
-        return "crs"
+        return "static_rules"
     eng = reason.engine
     if eng == "capability":
         return "capability_bola"
@@ -591,11 +567,11 @@ class PolicyConfig:
     state_db_path: str = ":memory:"
     internal_cidrs: list[str] = field(default_factory=lambda: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"])
     geo: dict[str, Any] = field(default_factory=dict)
-    crs_abuse: dict[str, Any] = field(default_factory=dict)
+    burst_abuse: dict[str, Any] = field(default_factory=dict)
     ueba: dict[str, Any] = field(default_factory=dict)
     payload_ml: dict[str, Any] = field(default_factory=dict)
     protocol: dict[str, Any] = field(default_factory=dict)
-    embedded_coraza: dict[str, Any] = field(default_factory=dict)
+    body_limits: dict[str, Any] = field(default_factory=dict)
     capability: dict[str, Any] = field(default_factory=dict)
     active_defense: dict[str, Any] = field(default_factory=dict)
     cohort: dict[str, Any] = field(default_factory=dict)
@@ -648,8 +624,6 @@ class PolicyConfig:
                         setattr(self, tkey, float(pdef["thresholds"][tkey]))
                 if not self.allow_single_ueba_block and pdef["allow_single_ueba_block"]:
                     self.allow_single_ueba_block = True
-            for ekey, eval_dflt in pdef["embedded_coraza"].items():
-                self.embedded_coraza.setdefault(ekey, eval_dflt)
         self.capabilities = norm_caps
         if self.enforce_tiers is not None:
             for tv in self.enforce_tiers:
@@ -745,11 +719,11 @@ class PolicyConfig:
                 state_db_path=self.state_db_path,
                 internal_cidrs=self.internal_cidrs,
                 geo=self.geo,
-                crs_abuse=self.crs_abuse,
+                burst_abuse=self.burst_abuse,
                 ueba=self.ueba,
                 payload_ml=self.payload_ml,
                 protocol=self.protocol,
-                embedded_coraza=self.embedded_coraza,
+                body_limits=self.body_limits,
                 capability=self.capability,
                 active_defense=self.active_defense,
                 cohort=self.cohort,
@@ -824,10 +798,6 @@ class PolicyConfig:
         if raw_caps is not None and not isinstance(raw_caps, dict):
             raise ValueError("policy.capabilities must be a mapping")
         caps = dict(raw_caps or {})
-        emb = dict(raw.get("embedded_coraza") or {})
-        if pdef is not None:
-            for ekey, eval_dflt in pdef["embedded_coraza"].items():
-                emb.setdefault(ekey, eval_dflt)
         thr_defaults = pdef["thresholds"] if pdef is not None else _DEFAULT_THRESHOLDS
         single_ueba_dflt = bool(pdef["allow_single_ueba_block"]) if pdef is not None else False
         return cls(
@@ -835,11 +805,11 @@ class PolicyConfig:
             state_db_path=str(raw.get("state_db_path", ":memory:")),
             internal_cidrs=list(raw.get("internal_cidrs", ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"])),
             geo=dict(raw.get("geo", {})),
-            crs_abuse=dict(raw.get("crs_abuse", {})),
+            burst_abuse=dict(raw.get("burst_abuse", {})),
             ueba=dict(raw.get("ueba", {})),
             payload_ml=dict(raw.get("payload_ml", {})),
             protocol=dict(raw.get("protocol", {})),
-            embedded_coraza=emb,
+            body_limits=dict(raw.get("body_limits") or {}),
             capability=dict(raw.get("capability", {})),
             active_defense=dict(raw.get("active_defense", {})),
             cohort=dict(raw.get("cohort", {})),
@@ -884,8 +854,6 @@ def _eval_tier_tree(
     cfg: PolicyConfig,
     event: RequestEvent,
     *,
-    coraza_hard_block: bool,
-    crs_score: float,
     burst_score: float,
     ueba_score: float,
     payload_score: float,
@@ -897,7 +865,6 @@ def _eval_tier_tree(
     soft_active_defense_score: float,
 ) -> tuple[DecisionTier, str, str, float, float | None, str, DecisionTier, float, dict[str, float]]:
     risk_score = max(
-        crs_score,
         burst_score,
         ueba_score,
         payload_score,
@@ -907,12 +874,11 @@ def _eval_tier_tree(
         active_defense_score,
         soft_active_defense_score,
     )
-    exploit_max = max(crs_score, payload_score, protocol_score, capability_score, active_defense_score)
+    exploit_max = max(payload_score, protocol_score, capability_score, active_defense_score)
     soft_burst = burst_score if burst_score < cfg.throttle_score_threshold else 0.0
     behavioral_max = max(ueba_score, soft_protocol_score, soft_active_defense_score, soft_burst)
 
     scores = {
-        "crs_disambiguator": crs_score,
         "burst_abuse": burst_score,
         "ueba": ueba_score,
         "payload_ml": payload_score,
@@ -922,7 +888,7 @@ def _eval_tier_tree(
         "active_defense": active_defense_score,
         "active_defense_soft": soft_active_defense_score,
     }
-    exploit_scores = {k: scores[k] for k in ("crs_disambiguator", "payload_ml", "protocol", "capability", "active_defense")}
+    exploit_scores = {k: scores[k] for k in ("payload_ml", "protocol", "capability", "active_defense")}
     behavioral_scores = {
         "ueba": ueba_score,
         "protocol_soft": soft_protocol_score,
@@ -933,10 +899,7 @@ def _eval_tier_tree(
     def top(d: dict[str, float]) -> str:
         return max(d, key=lambda k: d[k]) if d else ""
 
-    if coraza_hard_block:
-        intended = DecisionTier.BLOCK
-        rule, driver, value, thr = "coraza_blocked", "coraza", float(event.coraza.total_score), None
-    elif exploit_max >= cfg.block_score_threshold or (is_compound_ueba and ueba_score >= cfg.block_score_threshold):
+    if exploit_max >= cfg.block_score_threshold or (is_compound_ueba and ueba_score >= cfg.block_score_threshold):
         intended = DecisionTier.BLOCK
         if exploit_max >= cfg.block_score_threshold:
             rule, driver, value = "exploit_ge_block", top(exploit_scores), exploit_max
@@ -964,7 +927,7 @@ def _eval_tier_tree(
 
     cap = ""
     before_cap = intended
-    if event.client_kind == "internal" and not coraza_hard_block:
+    if event.client_kind == "internal":
         if intended in {DecisionTier.BLOCK, DecisionTier.THROTTLE}:
             intended = DecisionTier.ALERT
             cap = "internal_capped_at_alert"
@@ -979,7 +942,6 @@ def combine_decision(
     cfg: PolicyConfig,
     event: RequestEvent,
     *,
-    crs_score: float,
     burst_score: float,
     ueba_score: float,
     payload_score: float,
@@ -1003,12 +965,9 @@ def combine_decision(
     is_compound_ueba = any(r.code in {"ACCOUNT_TAKEOVER_COMPOUND", "WORKFLOW_EXFIL_COMPOUND"} for r in reasons)
 
     if not cfg.capabilities:
-        coraza_hard_block = event.coraza.listed_block or (event.coraza.blocked and crs_score >= cfg.block_score_threshold)
         intended, rule, driver, value, thr, cap, before_cap, risk_score, scores = _eval_tier_tree(
             cfg,
             event,
-            coraza_hard_block=coraza_hard_block,
-            crs_score=crs_score,
             burst_score=burst_score,
             ueba_score=ueba_score,
             payload_score=payload_score,
@@ -1025,9 +984,6 @@ def combine_decision(
         else:
             not_enforced_reason = "shadow_mode" if cfg.enforce_tiers is None else f"{intended.value} not in enforce_tiers"
     else:
-        static_hard = bool(event.coraza.listed_block)
-        crs_hard = bool((not static_hard) and event.coraza.blocked and crs_score >= cfg.block_score_threshold)
-        crs_disambig = 0.0 if (static_hard or crs_hard) else crs_score
         _static_codes = {"STATIC_DISALLOWED_METHOD", "STATIC_UNSUPPORTED_ENCODING", "STATIC_PROBE_BLOCK"}
         static_rule_score = max((r.score for r in reasons if r.code in _static_codes), default=0.0)
         pure_proto_score = (
@@ -1036,15 +992,13 @@ def combine_decision(
             else protocol_score
         )
 
-        def _project(allowed_modes: frozenset[str]) -> tuple[bool, float, float, float, float, float, float, float, float, float]:
+        def _project(allowed_modes: frozenset[str]) -> tuple[float, float, float, float, float, float, float, float]:
             caps = cfg.capabilities
             m = lambda k: caps.get(k, "enforce")
-            hard_cz = (static_hard and m("static_rules") in allowed_modes) or (crs_hard and m("crs") in allowed_modes)
-            c_sc = crs_score if hard_cz else (crs_disambig if m("crs_disambiguator") in allowed_modes else 0.0)
             b_sc = burst_score if m("burst_abuse") in allowed_modes else 0.0
             u_sc = ueba_score if m("ueba") in allowed_modes else 0.0
             p_sc = payload_score if m("payload_ml") in allowed_modes else 0.0
-            wb_sc = waf_body_score if (m("crs") in allowed_modes or m("static_rules") in allowed_modes) else 0.0
+            wb_sc = waf_body_score if m("static_rules") in allowed_modes else 0.0
             sr_sc = static_rule_score if m("static_rules") in allowed_modes else 0.0
             pr_sc = max(pure_proto_score if m("protocol") in allowed_modes else 0.0, wb_sc, sr_sc)
             spr_sc = soft_protocol_score if m("protocol") in allowed_modes else 0.0
@@ -1057,23 +1011,21 @@ def combine_decision(
                 soft_active_defense_score if m("active_defense") in allowed_modes else 0.0,
                 soft_cohort_score if m("cohort") in allowed_modes else 0.0,
             )
-            return hard_cz, c_sc, b_sc, u_sc, p_sc, pr_sc, spr_sc, cap_sc, ad_sc, sad_sc
+            return b_sc, u_sc, p_sc, pr_sc, spr_sc, cap_sc, ad_sc, sad_sc
 
         int_args = _project(frozenset({"shadow", "step_up", "enforce"}))
         intended, rule, driver, value, thr, cap, before_cap, risk_score, scores = _eval_tier_tree(
             cfg,
             event,
-            coraza_hard_block=int_args[0],
-            crs_score=int_args[1],
-            burst_score=int_args[2],
-            ueba_score=int_args[3],
-            payload_score=int_args[4],
+            burst_score=int_args[0],
+            ueba_score=int_args[1],
+            payload_score=int_args[2],
             is_compound_ueba=is_compound_ueba and cfg.capabilities.get("ueba", "enforce") != "off",
-            protocol_score=int_args[5],
-            soft_protocol_score=int_args[6],
-            capability_score=int_args[7],
-            active_defense_score=int_args[8],
-            soft_active_defense_score=int_args[9],
+            protocol_score=int_args[3],
+            soft_protocol_score=int_args[4],
+            capability_score=int_args[5],
+            active_defense_score=int_args[6],
+            soft_active_defense_score=int_args[7],
         )
 
         if cfg.shadow_mode:
@@ -1084,34 +1036,30 @@ def combine_decision(
             enforced = _eval_tier_tree(
                 cfg,
                 event,
-                coraza_hard_block=enf_args[0],
-                crs_score=enf_args[1],
-                burst_score=enf_args[2],
-                ueba_score=enf_args[3],
-                payload_score=enf_args[4],
+                burst_score=enf_args[0],
+                ueba_score=enf_args[1],
+                payload_score=enf_args[2],
                 is_compound_ueba=is_compound_ueba and cfg.capabilities.get("ueba", "enforce") == "enforce",
-                protocol_score=enf_args[5],
-                soft_protocol_score=enf_args[6],
-                capability_score=enf_args[7],
-                active_defense_score=enf_args[8],
-                soft_active_defense_score=enf_args[9],
+                protocol_score=enf_args[3],
+                soft_protocol_score=enf_args[4],
+                capability_score=enf_args[5],
+                active_defense_score=enf_args[6],
+                soft_active_defense_score=enf_args[7],
             )[0]
             if any(mode == "step_up" for mode in cfg.capabilities.values()):
                 su_args = _project(frozenset({"enforce", "step_up"}))
                 tier_su = _eval_tier_tree(
                     cfg,
                     event,
-                    coraza_hard_block=su_args[0],
-                    crs_score=su_args[1],
-                    burst_score=su_args[2],
-                    ueba_score=su_args[3],
-                    payload_score=su_args[4],
+                    burst_score=su_args[0],
+                    ueba_score=su_args[1],
+                    payload_score=su_args[2],
                     is_compound_ueba=is_compound_ueba and cfg.capabilities.get("ueba", "enforce") in {"enforce", "step_up"},
-                    protocol_score=su_args[5],
-                    soft_protocol_score=su_args[6],
-                    capability_score=su_args[7],
-                    active_defense_score=su_args[8],
-                    soft_active_defense_score=su_args[9],
+                    protocol_score=su_args[3],
+                    soft_protocol_score=su_args[4],
+                    capability_score=su_args[5],
+                    active_defense_score=su_args[6],
+                    soft_active_defense_score=su_args[7],
                 )[0]
                 if _TIER_RANK[tier_su] > _TIER_RANK[DecisionTier.STEP_UP]:
                     tier_su = DecisionTier.STEP_UP
@@ -1152,7 +1100,6 @@ def apply_exceptions(
     event: RequestEvent,
     *,
     prev_route: str,
-    crs_score: float,
     burst_score: float,
     ueba_score: float,
     payload_score: float,
@@ -1180,7 +1127,7 @@ def apply_exceptions(
 
     matched_names: list[str] = []
     cur_reasons = list(reasons)
-    c_sc, b_sc, u_sc, p_sc = crs_score, burst_score, ueba_score, payload_score
+    b_sc, u_sc, p_sc = burst_score, ueba_score, payload_score
     pr_sc, spr_sc = protocol_score, soft_protocol_score
     cap_sc, ad_sc, sad_sc = capability_score, active_defense_score, soft_active_defense_score
     co_sc, sco_sc, wb_sc = cohort_score, soft_cohort_score, waf_body_score
@@ -1220,8 +1167,6 @@ def apply_exceptions(
 
         rem_engines = {r.engine for r in cur_reasons}
         rem_codes = {r.code for r in cur_reasons}
-        if "crs_disambiguator" not in rem_engines and not (event.coraza.blocked or event.coraza.listed_block):
-            c_sc = 0.0
         if "burst_abuse" not in rem_engines:
             b_sc = 0.0
         if "ueba" not in rem_engines:
@@ -1249,7 +1194,6 @@ def apply_exceptions(
             cfg,
             event,
             explain=sub,
-            crs_score=c_sc,
             burst_score=b_sc,
             ueba_score=u_sc,
             payload_score=p_sc,

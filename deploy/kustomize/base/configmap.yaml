@@ -28,8 +28,6 @@ data:
       metrics_host: "0.0.0.0"
       metrics_port: 8085
       max_body_bytes: 16384
-      trust_coraza_headers: true
-      strip_coraza_headers: true
       inject_risk_headers: true
       min_emit_tier: "alert"
       output_format: "ocsf"

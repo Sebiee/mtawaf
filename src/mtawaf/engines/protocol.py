@@ -229,7 +229,6 @@ class ProtocolEnvelopeEngine:
         host_model: "HostModel",
         *,
         payload_score: float = 0.0,
-        crs_score: float = 0.0,
         decompressed_ok: bool = True,
     ) -> tuple[float, float, list[Reason], bool]:
         """Evaluate RFC protocol sanity + learned positive-security envelope.
@@ -243,7 +242,7 @@ class ProtocolEnvelopeEngine:
         q = event.query
         h = event.host
         raw_uri = f"{p}?{q}" if q else (p or "/")
-        if self.static_guards and not event.coraza.listed_block:
+        if self.static_guards:
             method_up = (event.method or "GET").upper()
             if method_up not in _NATIVE_ALLOWED_METHODS:
                 return 0.98, 0.0, [
@@ -699,7 +698,7 @@ class ProtocolEnvelopeEngine:
             env_ev = {"deviations": [[k, safe_log_snippet(str(v), 160)] for k, v in devs[:8]], "route": route,
                       "status": event.status, "rare_origin": bool(rare_origin), "origin": origin_lbl,
                       "route_surprisal_bits": round(float(r_surp), 2), "sensitive_route": is_sensitive,
-                      "payload_score": round(float(payload_score), 4), "crs_score": round(float(crs_score), 4)}
+                      "payload_score": round(float(payload_score), 4)}
 
             if event.status >= 500 and host_model.baseline_5xx_rate() < 0.10:
                 sc = min(0.76, 0.56 + 0.08 * len(devs) + (0.08 if rare_origin else 0.0))
@@ -713,7 +712,7 @@ class ProtocolEnvelopeEngine:
                         evidence={**env_ev, "baseline_5xx_rate": round(float(host_model.baseline_5xx_rate()), 4)},
                     )
                 )
-            elif payload_score >= 0.25 or crs_score >= 0.25:
+            elif payload_score >= 0.25:
                 sc = min(0.65, 0.42 + 0.10 * len(devs))
                 soft_score = max(soft_score, sc)
                 reasons.append(
@@ -721,7 +720,7 @@ class ProtocolEnvelopeEngine:
                         engine="protocol",
                         code="HTTP_ENVELOPE_EXPLOIT_BOOST",
                         score=sc,
-                        detail=f"Envelope deviation ({dev_summary}) corroborated payload/CRS signal",
+                        detail=f"Envelope deviation ({dev_summary}) corroborated payload signal",
                         evidence=env_ev,
                     )
                 )

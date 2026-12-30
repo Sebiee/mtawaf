@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import gzip
 
-from mtawaf.engines.crs_abuse import BurstAbuseTracker
+from mtawaf.engines.burst_abuse import BurstAbuseTracker
 from mtawaf.engines.payload_ml import PayloadMlEngine, PureNumpyCharPayloadModel, should_inspect_leaf
 from mtawaf.engines.protocol import ProtocolEnvelopeEngine
 from mtawaf.engines.ueba import HostModel
@@ -14,7 +14,7 @@ from mtawaf.geo import StaticGeoResolver
 from mtawaf.normalizer import extract_payload_leaves, parse_multipart_parts
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, DecisionTier, GeoInfo, RequestEvent
+from mtawaf.schema import DecisionTier, GeoInfo, RequestEvent
 
 
 def test_multipart_parsing_and_benign_multipart_zero_fp() -> None:
@@ -193,29 +193,19 @@ def test_cve_benchmark_zero_benign_fps() -> None:
     assert rep["attacks_detected"] >= 11
 
 
-def test_should_inspect_leaf_skips_trivial_words_under_protocol_crs() -> None:
+def test_should_inspect_leaf_skips_trivial_words() -> None:
     ev_proto = RequestEvent(
         ts=1.0,
         client_ip="198.51.100.1",
         host="app.example.com",
         method="GET",
         path="/app.js",
-        coraza=CorazaSignal(total_score=5, matched_rules=[(920420, "REQUEST_HEADERS:Content-Type"), (920180, "REQUEST_PROTOCOL")]),
     )
     assert should_inspect_leaf("ARGS_GET:ln", "javascript", ev_proto) is False
-    assert should_inspect_leaf("CORAZA_DATA", "0", ev_proto) is False
-    assert should_inspect_leaf("CORAZA_DATA", "HTTP/1.1", ev_proto) is False
+    assert should_inspect_leaf("ARGS_GET:n", "0", ev_proto) is False
 
-    # Real payload CRS rule or genuine exploit shapes must still be inspected
-    ev_payload_crs = RequestEvent(
-        ts=1.0,
-        client_ip="203.0.113.1",
-        host="app.example.com",
-        method="GET",
-        path="/search",
-        coraza=CorazaSignal(total_score=5, matched_rules=[(942100, "ARGS_GET:q")]),
-    )
-    assert should_inspect_leaf("ARGS_GET:q", "http://169.254.169.254/latest", ev_payload_crs) is True
+    # Genuine exploit shapes must still be inspected
+    assert should_inspect_leaf("ARGS_GET:q", "http://169.254.169.254/latest", ev_proto) is True
     assert should_inspect_leaf("ARGS_GET:q", "javascript:alert(1)", ev_proto) is True
     assert should_inspect_leaf("REQUEST_URI", "/../../../etc/passwd", ev_proto) is True
     assert should_inspect_leaf("JSON_KEY:__proto__", '"__proto__": {"isAdmin": true}', ev_proto) is True

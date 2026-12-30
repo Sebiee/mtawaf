@@ -1044,10 +1044,6 @@ def train_and_export(
         va_s.extend(sb_va)
         te_s.extend(sb_te)
 
-    teacher_boost = [s for s in tr_s if s.category == "coraza_teacher_public"]
-    if teacher_boost:
-        tr_s.extend(teacher_boost)
-        print(f"Boosted {len(teacher_boost)} coraza_teacher_public train samples (2x weight)", flush=True)
 
     tr_s_orig = list(tr_s)
     va_s_orig = list(va_s)

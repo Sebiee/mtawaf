@@ -773,17 +773,7 @@ def load_external_split(
     seed: int = 42,
     max_lines: int = 80000,
 ) -> tuple[list[PayloadSample], list[PayloadSample], list[PayloadSample]]:
-    """Load public exploit payload files (filtering out plain-word fuzz lists) and split 70/15/15.
-
-    When ``MTAWAF_OFFLINE_CORAZA_TEACHER=1`` and ``libcoraza_crs.so`` is available locally,
-    lines rejected by ``has_exploit_grammar`` that contain punctuation/operators are evaluated
-    offline by Coraza PL1 (rules 921000..949999) so the neural model distills long-tail public
-    attacks with zero runtime Coraza dependency.
-    """
-    import concurrent.futures
-    import os
-    import time
-
+    """Load public exploit payload files (filtering out plain-word fuzz lists) and split 70/15/15."""
     seen: set[str] = set()
     files: list[Path] = []
     for raw in paths:
@@ -802,11 +792,6 @@ def load_external_split(
         else:
             files.append(p)
 
-    use_teacher = os.environ.get("MTAWAF_OFFLINE_CORAZA_TEACHER") == "1"
-    max_teacher_candidates = int(os.environ.get("MTAWAF_TEACHER_MAX_CANDIDATES", "35000"))
-    teacher_cands: list[str] = []
-    teacher_seen: set[str] = set()
-
     items: list[PayloadSample] = []
     for fp in files:
         for line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -817,65 +802,8 @@ def load_external_split(
                 if s not in seen and len(items) < max_lines:
                     seen.add(s)
                     items.append(PayloadSample(text=s, label=1, category="external_public"))
-            elif use_teacher and len(teacher_cands) < max_teacher_candidates and s not in teacher_seen:
-                if any(not c.isalnum() and not c.isspace() for c in s):
-                    teacher_seen.add(s)
-                    teacher_cands.append(s)
-        if len(items) >= max_lines and (not use_teacher or len(teacher_cands) >= max_teacher_candidates):
+        if len(items) >= max_lines:
             break
-
-    if use_teacher and teacher_cands and len(items) < max_lines:
-        t0 = time.monotonic()
-        try:
-            from mtawaf.engines.embedded_coraza import EmbeddedCorazaEngine
-            from mtawaf.schema import RequestEvent
-
-            eng = EmbeddedCorazaEngine(
-                {
-                    "enabled": True,
-                    "max_paranoia": 1,
-                    "static_blocklist": False,
-                    "block_cms_probes": False,
-                }
-            )
-            if not eng.enabled:
-                raise RuntimeError("EmbeddedCorazaEngine failed to load libcoraza_crs.so")
-
-            def _probe(s: str) -> str | None:
-                ev = RequestEvent(
-                    ts=1700000000.0,
-                    client_ip="198.51.100.1",
-                    method="GET",
-                    host="teacher.example",
-                    path="/search",
-                    query="q=" + urllib.parse.quote(s, safe=""),
-                    user_agent=s if ("(" in s or "${" in s) else "Mozilla/5.0",
-                )
-                sig, _status, _reasons = eng.evaluate(ev)
-                if getattr(sig, "pl1_score", sig.total_score) >= 5 and any(
-                    921000 <= int(rid) < 950000 for rid, _ in sig.matched_rules
-                ):
-                    return s
-                return None
-
-            admitted = 0
-            budget = max_lines - len(items)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-                for hit in pool.map(_probe, teacher_cands, chunksize=64):
-                    if hit is not None and hit not in seen:
-                        seen.add(hit)
-                        items.append(PayloadSample(text=hit, label=1, category="coraza_teacher_public"))
-                        admitted += 1
-                        if admitted >= budget:
-                            break
-            dt = time.monotonic() - t0
-            print(
-                f"[CORAZA-TEACHER] scanned={len(teacher_cands)} admitted={admitted} "
-                f"total_ext={len(items)} elapsed={dt:.1f}s",
-                flush=True,
-            )
-        except Exception as exc:
-            print(f"[CORAZA-TEACHER] skipped ({exc})", flush=True)
 
     return _split_by_family_key(items, seed)
 

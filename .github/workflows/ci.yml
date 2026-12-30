@@ -18,14 +18,6 @@ jobs:
         run: |
           uv venv --clear
           uv pip install -e ".[runtime,dev]"
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.24"
-          cache-dependency-path: native/libcoraza/go.sum
-      - name: Build native libcoraza_crs.so
-        run: |
-          cd native/libcoraza
-          CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o ../../src/mtawaf/engines/libcoraza_crs.so .
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -63,15 +55,17 @@ jobs:
           from mtawaf.pipeline import MtawafPipeline
           from mtawaf.policy import PolicyConfig
           from mtawaf.schema import RequestEvent
-          cfg = {'state_db_path': ':memory:', 'embedded_coraza': {'enabled': True, 'max_paranoia': 2}, 'policy': {'preset': 'permissive'}}
+          cfg = {'state_db_path': ':memory:', 'policy': {'preset': 'permissive'}, 'body_limits': {'mode': 'reject', 'default_kib': 128}}
           py = MtawafPipeline(PolicyConfig.from_dict(cfg))
-          assert py.embedded_coraza is not None and not py.embedded_coraza.enabled
           ev_env = RequestEvent(ts=1.0, client_ip='198.51.100.1', method='GET', host='app.example', path='/.env', user_agent='Mozilla/5.0', headers={'host': 'app.example', 'user-agent': 'Mozilla/5.0'})
           ev_cc = RequestEvent(ts=2.0, client_ip='198.51.100.2', method='GET', host='app.example', path='/form', user_agent='Mozilla/5.0', headers={'host': 'app.example', 'user-agent': 'Mozilla/5.0', 'cookie': 'consent_prefs={\"categories\":[],\"revision\":0,\"rfc_cookie\":false,\"consent_date\":\"2026-01-15T12:00:00.000Z\"}'})
+          ev_big = RequestEvent(ts=3.0, client_ip='198.51.100.3', method='POST', host='app.example', path='/upload', user_agent='Mozilla/5.0', headers={'host': 'app.example', 'user-agent': 'Mozilla/5.0', 'content-type': 'application/x-www-form-urlencoded'}, body='a=' + 'x' * (200 * 1024))
           assert py.process_event(ev_env).tier.value == 'block'
           assert py.process_event(ev_cc).tier.value == 'allow'
+          assert py.process_event(ev_big).tier.value == 'block'
           with NativeMtawafPipeline(cfg) as rs:
               assert rs.process_event(ev_env)['tier'] == 'block'
               assert rs.process_event(ev_cc)['tier'] == 'allow'
-          print('Zero-Coraza v0.8.0 container smoke test OK')
+              assert rs.process_event(ev_big)['tier'] == 'block'
+          print('container smoke test OK')
           "

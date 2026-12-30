@@ -2,10 +2,9 @@
 
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, Decision, DecisionTier, GeoInfo, Reason, RequestEvent
+from mtawaf.schema import Decision, DecisionTier, GeoInfo, Reason, RequestEvent
 
 __all__ = [
-    "CorazaSignal",
     "Decision",
     "DecisionTier",
     "GeoInfo",

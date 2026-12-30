@@ -73,7 +73,6 @@ pub enum ZoneKind {
     RequestHeaders,
     RequestUri,
     GraphqlArg,
-    CorazaData,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,8 +131,6 @@ impl<'a> ParsedZone<'a> {
             (ZoneKind::RequestBody, "")
         } else if let Some(t) = strip_prefix_ci(inner, "GRAPHQL_ARG:") {
             (ZoneKind::GraphqlArg, t)
-        } else if strip_prefix_ci(inner, "CORAZA_DATA").is_some() {
-            (ZoneKind::CorazaData, "")
         } else {
             (ZoneKind::Generic, inner)
         };
@@ -158,7 +155,7 @@ impl<'a> ParsedZone<'a> {
             ZoneKind::RequestHeaders => ZONE_TOKEN_HEADER,
             ZoneKind::RequestUri => ZONE_TOKEN_PATH,
             ZoneKind::RequestBody => ZONE_TOKEN_BODY,
-            ZoneKind::Generic | ZoneKind::GraphqlArg | ZoneKind::CorazaData => ZONE_TOKEN_GENERIC,
+            ZoneKind::Generic | ZoneKind::GraphqlArg => ZONE_TOKEN_GENERIC,
         }
     }
 
@@ -268,7 +265,7 @@ pub const SKIP_HEADERS: &[&str] = &[
     "user-agent",
 ];
 
-pub const SKIP_HEADER_PREFIXES: &[&str] = &["x-coraza-", "x-mtawaf-", "sec-ch-ua-"];
+pub const SKIP_HEADER_PREFIXES: &[&str] = &["x-mtawaf-", "sec-ch-ua-"];
 
 const OPAQUE_SESSION_COOKIES: &[&str] = &[
     "jsessionid",
@@ -353,8 +350,6 @@ static COOKIE_SESS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[;\s])(?:JSESSIONID|PHPSESSID|sessionid|connect\.sid|_oauth2_proxy)=([^;\s]{8,128})")
         .unwrap()
 });
-static CRS_PIPE_MIME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\|[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+\|$").unwrap());
 static MULTI_SLASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/{2,}").unwrap());
 pub static BOUNDARY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)boundary=(?:"([^"]+)"|([^;\s]+))"#).unwrap());
@@ -2133,7 +2128,7 @@ pub fn extract_payload_leaves(
     if !body_text.is_empty() {
         let mut b = body_text.trim_start_matches('\u{feff}').trim();
         let ct_raw = event.header_ci("content-type").unwrap_or("");
-        if is_binary_content_type(ct_raw) && event.coraza.total_score == 0 {
+        if is_binary_content_type(ct_raw) {
             b = "";
         }
         let is_multipart = ct_raw.to_ascii_lowercase().contains("multipart/form-data")
@@ -2188,8 +2183,7 @@ pub fn extract_payload_leaves(
                             &format!("filename={pfile}; content-type={p_ct}; head={head96}"),
                         );
                     }
-                    if event.coraza.total_score == 0
-                        && !starts_active
+                    if !starts_active
                         && (is_binary_content_type(&p_ct) || (!pfile.is_empty() && bin_magic))
                     {
                         continue;
@@ -2312,19 +2306,6 @@ pub fn extract_payload_leaves(
             continue;
         }
         add!(&format!("REQUEST_HEADERS:{hk}"), hv);
-    }
-
-    for (idx, md) in event.coraza.matched_data.iter().enumerate() {
-        if CRS_PIPE_MIME_RE.is_match(md.trim()) {
-            continue;
-        }
-        let zone = event
-            .coraza
-            .matched_vars
-            .get(idx)
-            .map(|s| s.as_str())
-            .unwrap_or("CORAZA_DATA");
-        add!(zone, md);
     }
 
     leaves

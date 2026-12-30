@@ -76,19 +76,6 @@ def _event_to_json(event: RequestEvent | dict[str, Any]) -> bytes:
         "headers": dict(event.headers or {}),
         "body": event.body,
         "response_body": getattr(event, "response_body", ""),
-        "coraza": {
-            "total_score": event.coraza.total_score,
-            "pl1_score": getattr(event.coraza, "pl1_score", 0),
-            "blocked": event.coraza.blocked,
-            "listed_block": event.coraza.listed_block,
-            "evaluated": getattr(event.coraza, "evaluated", False),
-            "matched_rules": [[int(r), str(m)] for r, m in event.coraza.matched_rules],
-            "tags": list(event.coraza.tags),
-            "paranoia_levels": [int(x) for x in event.coraza.paranoia_levels],
-            "matched_vars": list(event.coraza.matched_vars),
-            "matched_data": list(event.coraza.matched_data),
-            "body_errors": list(event.coraza.body_errors),
-        },
     }
     if event.geo is not None:
         d["geo"] = {

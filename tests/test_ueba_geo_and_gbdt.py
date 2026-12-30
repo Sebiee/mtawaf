@@ -1,4 +1,4 @@
-"""Tests for Engine 2 (hashed session + GeoIP MMDB) and Engine 1 (local GBDT + PL2 readiness)."""
+"""Tests for Engine 2 (hashed session + GeoIP MMDB), replay findings and static-asset detection."""
 
 from __future__ import annotations
 
@@ -6,15 +6,13 @@ import json
 from pathlib import Path
 
 from mtawaf.adapters.envoy_jsonl import parse_envoy_record
-from mtawaf.engines.crs_abuse import CrsDisambiguator
 from mtawaf.engines.ueba import UebaEngine, UebaStore
 from mtawaf.eval.replay import run_jsonl_replay
 from mtawaf.geo import MaxMindGeoResolver, StaticGeoResolver
 from mtawaf.normalizer import extract_hashed_session_id
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
-from mtawaf.schema import CorazaSignal, DecisionTier, GeoInfo, RequestEvent
-from mtawaf.training.train_gbdt import format_crs_training_report, train_crs_gbdt_local
+from mtawaf.schema import DecisionTier, GeoInfo, RequestEvent
 
 
 def test_hashed_session_extraction_never_exposes_raw_token() -> None:
@@ -123,116 +121,6 @@ def test_maxmind_resolver_cache_and_optional_real_mmdb() -> None:
             assert res.cache_hits >= 1
         finally:
             res.close()
-
-
-def test_train_crs_gbdt_local_and_pl2_readiness(tmp_path: Path) -> None:
-    events: list[RequestEvent] = []
-    # Clean regular traffic + 4 benign CRS hits on a JSF route
-    for i in range(40):
-        c = CorazaSignal(matched_rules=[(941130, "ARGS:profiles")], total_score=5, paranoia_levels=[1], matched_vars=["ARGS:profiles"]) if i < 4 else CorazaSignal()
-        events.append(
-            RequestEvent(
-                ts=1700000000.0 + i,
-                client_ip="198.51.100.20",
-                client_kind="regular",
-                host="portal.example.org",
-                method="POST",
-                path="/dashboard/view",
-                body="appForm:manageUsers:section=./views/dashboard.xhtml",
-                status=200,
-                coraza=c,
-            )
-        )
-    # Real attack blocked by Coraza
-    for i in range(6):
-        events.append(
-            RequestEvent(
-                ts=1700000500.0 + i,
-                client_ip="203.0.113.77",
-                client_kind="other",
-                host="portal.example.org",
-                method="GET",
-                path="/search",
-                query="q=1' UNION SELECT 1,2,3--",
-                status=406,
-                coraza=CorazaSignal(matched_rules=[(942100, "ARGS:q")], total_score=10, blocked=True, paranoia_levels=[1]),
-            )
-        )
-
-    bundle_dir = tmp_path / "crs_gbdt_v1"
-    rep = train_crs_gbdt_local(events, bundle_dir, seed=42)
-    assert rep["val_roc_auc"] >= 0.90
-    assert (bundle_dir / "crs_booster.json").exists()
-    assert (bundle_dir / "route_baselines.json").exists()
-    assert "198.51.100.20" not in (bundle_dir / "route_baselines.json").read_text(encoding="utf-8")
-
-    txt = format_crs_training_report(rep)
-    assert "READY_FOR_PL2_SHADOW" in txt or "NEEDS_TUNING" in txt
-    assert "ctl:ruleRemoveTargetById=941130" in txt
-
-    loaded = CrsDisambiguator.load_bundle(bundle_dir)
-    assert loaded.booster is not None
-    # Benign regular route hit should stay suppressed
-    sc_reg, _ = loaded.score(events[0], payload_ml_score=0.02)
-    assert sc_reg < 0.40
-
-
-def test_26_feature_gbdt_cold_start_benign_vs_protocol_abuse(tmp_path: Path) -> None:
-    assert CrsDisambiguator.FEATURE_DIM == 26
-    bundle_dir = tmp_path / "crs_gbdt_v2"
-    train_crs_gbdt_local([], bundle_dir, seed=42)
-    loaded = CrsDisambiguator.load_bundle(bundle_dir)
-    assert loaded.booster is not None
-
-    # Cold-start non-DC 'other' client with 920180 (score=3, 200 OK, payload_ml=0.0) -> < 0.25
-    ev_benign_other = RequestEvent(
-        ts=1700000000.0,
-        client_ip="198.51.100.77",
-        client_kind="other",
-        host="api.example.org",
-        method="POST",
-        path="/api/v1/auth",
-        status=200,
-        geo=GeoInfo(country="US", asn=64500, is_vpn_or_dc=False),
-        coraza=CorazaSignal(total_score=3, matched_rules=[(920180, "REQUEST_PROTOCOL")], paranoia_levels=[1]),
-    )
-    sc_ben, _ = loaded.score(ev_benign_other, recent_4xx_rate=0.0, recent_crs_hits=0, payload_ml_score=0.0)
-    assert sc_ben < 0.25
-
-    # Cold-start DC 'other' client abusing protocol (score=8, 403, recent_4xx_rate=0.6) -> >= 0.55
-    ev_proto_abuse = RequestEvent(
-        ts=1700000001.0,
-        client_ip="203.0.113.1",
-        client_kind="other",
-        host="api.example.org",
-        method="POST",
-        path="/api/v1/orders",
-        status=403,
-        geo=GeoInfo(country="NL", asn=49981, is_vpn_or_dc=True),
-        coraza=CorazaSignal(
-            total_score=8,
-            matched_rules=[(920180, "REQUEST_PROTOCOL"), (920420, "REQUEST_HEADERS:Content-Type")],
-            paranoia_levels=[1],
-        ),
-    )
-    sc_abuse, _ = loaded.score(ev_proto_abuse, recent_4xx_rate=0.60, recent_crs_hits=3, payload_ml_score=0.05)
-    assert sc_abuse >= 0.55
-
-    # Real SQLi even on 200 OK -> >= 0.55
-    ev_sqli = RequestEvent(
-        ts=1700000002.0,
-        client_ip="203.0.113.2",
-        client_kind="other",
-        host="api.example.org",
-        method="GET",
-        path="/search",
-        query="q=1' UNION SELECT 1,2--",
-        status=200,
-        geo=GeoInfo(country="NL", asn=49981, is_vpn_or_dc=True),
-        coraza=CorazaSignal(total_score=5, matched_rules=[(942100, "ARGS:q")], paranoia_levels=[1]),
-    )
-    sc_sqli, _ = loaded.score(ev_sqli, recent_4xx_rate=0.0, recent_crs_hits=0, payload_ml_score=0.90)
-    assert sc_sqli >= 0.55
 
 
 def test_jsonl_replay_dump_findings_and_ueba_summary(tmp_path: Path) -> None:

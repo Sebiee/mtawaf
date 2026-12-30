@@ -34,7 +34,6 @@ _JSESSIONID_TOK_RE = re.compile(r"(?i);jsessionid=([A-Za-z0-9._-]{8,128})")
 _COOKIE_SESS_RE = re.compile(
     r"(?i)(?:^|[;\s])(?:JSESSIONID|PHPSESSID|sessionid|connect\.sid|_oauth2_proxy)=([^;\s]{8,128})"
 )
-_CRS_PIPE_MIME_RE = re.compile(r"^\|[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+\|$")
 _MULTI_SLASH_RE = re.compile(r"/{2,}")
 _BOUNDARY_RE = re.compile(r'(?i)boundary=(?:"([^"]+)"|([^;\s]+))')
 _CD_NAME_RE = re.compile(r'(?i)\bname="([^"]*)"')
@@ -103,7 +102,7 @@ _SKIP_HEADERS: frozenset[str] = frozenset(
         "user-agent",
     }
 )
-_SKIP_HEADER_PREFIXES: tuple[str, ...] = ("x-coraza-", "x-mtawaf-", "sec-ch-ua-")
+_SKIP_HEADER_PREFIXES: tuple[str, ...] = ("x-mtawaf-", "sec-ch-ua-")
 _OPAQUE_SESSION_COOKIES: frozenset[str] = frozenset(
     {
         "jsessionid",
@@ -1058,7 +1057,7 @@ def extract_payload_leaves(
     max_leaves: int = 64,
     body_override: str | None = None,
 ) -> list[tuple[str, str]]:
-    """Extract decoded HTTP parameter/header/body leaves and Coraza matched_data."""
+    """Extract decoded HTTP parameter/header/body leaves."""
     leaves: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -1135,7 +1134,7 @@ def extract_payload_leaves(
             if hk.lower() == "content-type":
                 ct_raw = hv
                 break
-        if is_binary_content_type(ct_raw) and event.coraza.total_score == 0:
+        if is_binary_content_type(ct_raw):
             b = ""
         is_multipart = ("multipart/form-data" in ct_raw.lower()) or (
             not ct_raw and b.startswith("--") and "Content-Disposition:" in b[:512]
@@ -1165,7 +1164,7 @@ def extract_payload_leaves(
                             f"MULTIPART_MISMATCH:{pname}",
                             f"filename={pfile}; content-type={p_ct}; head={pb_strip[:96]}",
                         )
-                    if event.coraza.total_score == 0 and not starts_with_active_markup and (
+                    if not starts_with_active_markup and (
                         is_binary_content_type(p_ct)
                         or (bool(pfile) and pbody.startswith(_BINARY_MAGIC_PREFIXES))
                     ):
@@ -1251,12 +1250,6 @@ def extract_payload_leaves(
         if hkl == "amp-cache-transform" and _SAFE_AMP_TRANSFORM_RE.fullmatch(hv.strip()):
             continue
         _add(f"REQUEST_HEADERS:{hk}", hv)
-
-    for idx, md in enumerate(event.coraza.matched_data):
-        if _CRS_PIPE_MIME_RE.match(md.strip()):
-            continue
-        zone = event.coraza.matched_vars[idx] if idx < len(event.coraza.matched_vars) else "CORAZA_DATA"
-        _add(zone, md)
 
     return leaves
 

@@ -10,7 +10,7 @@ from typing import Any
 
 from mtawaf.adapters.envoy_jsonl import load_jsonl_events
 from mtawaf.adapters.nginx import load_nginx_events
-from mtawaf.adapters.victorialogs import VictoriaLogsClient, fetch_victorialogs_events_with_stats
+from mtawaf.adapters.victorialogs import VictoriaLogsClient, fetch_victorialogs_events
 from mtawaf.native_engine import NativeMtawafPipeline, find_native_library
 from mtawaf.pipeline import MtawafPipeline
 from mtawaf.policy import PolicyConfig
@@ -37,11 +37,11 @@ def _policy_to_native_dict(cfg: PolicyConfig) -> dict[str, Any]:
         "state_db_path": cfg.state_db_path,
         "internal_cidrs": list(cfg.internal_cidrs),
         "geo": dict(cfg.geo),
-        "crs_abuse": dict(cfg.crs_abuse),
+        "burst_abuse": dict(cfg.burst_abuse),
         "ueba": dict(cfg.ueba),
         "payload_ml": dict(cfg.payload_ml),
         "protocol": dict(cfg.protocol),
-        "embedded_coraza": dict(cfg.embedded_coraza),
+        "body_limits": dict(cfg.body_limits),
         "capability": dict(cfg.capability),
         "active_defense": dict(cfg.active_defense),
         "cohort": dict(cfg.cohort),
@@ -99,7 +99,7 @@ def _evaluate_events(
                 w_2xx[k] += 1
             elif ev.status == 404:
                 w_404[k] += 1
-            if ev.status in (401, 422) or ev.coraza.blocked or ev.coraza.listed_block:
+            if ev.status in (401, 422):
                 w_bad[k] += 1
         warmup_regular_set = {
             k for k, n_ok in w_2xx.items() if n_ok >= 5 and w_404.get(k, 0) <= n_ok and w_bad.get(k, 0) < 3
@@ -113,7 +113,6 @@ def _evaluate_events(
             for ev in warmup_evs
             if ev.client_kind in {"internal", "regular"}
             and ev.status < 400
-            and not (ev.coraza.blocked or ev.coraza.listed_block)
         ]
         if verbose:
             print(
@@ -221,7 +220,7 @@ def _evaluate_events(
                     if kind in {"internal", "regular"}:
                         regular_fp_count += 1
                         regular_patterns[(ev.host, route_tmpl, codes)] += 1
-                    elif not (ev.coraza.blocked or ev.coraza.listed_block):
+                    else:
                         new_findings_count += 1
                         gkey = (intended_val, ev.client_ip, ev.host, codes)
                         g = grouped_other[gkey]
@@ -295,7 +294,7 @@ def _evaluate_events(
                     if kind in {"internal", "regular"}:
                         regular_fp_count += 1
                         regular_patterns[(ev.host, route_tmpl, codes)] += 1
-                    elif not (ev.coraza.blocked or ev.coraza.listed_block):
+                    else:
                         new_findings_count += 1
                         gkey = (intended_val, ev.client_ip, ev.host, codes)
                         g = grouped_other[gkey]
@@ -383,7 +382,7 @@ def _evaluate_events(
         "evaluated_events": total,
         "tier_by_client_kind": {k: dict(v) for k, v in tier_by_kind.items()},
         "top_reason_codes": reason_counts.most_common(10),
-        "new_detections_beyond_coraza_pl1": new_findings_count,
+        "new_detections_other_clients": new_findings_count,
         "regular_or_internal_flagged": regular_fp_count,
         "top_regular_flagged": top_regular,
         "top_new_findings_grouped": top_new_grouped,
@@ -397,13 +396,11 @@ def _evaluate_events(
 
 def run_jsonl_replay(
     access_log: str,
-    coraza_log: str | None = None,
     config_path: str | None = None,
     *,
     warmup_frac: float = 0.25,
     extra_internal_cidrs: list[str] | None = None,
     payload_model_path: str | None = None,
-    crs_model_path: str | None = None,
     geo_city: str | None = None,
     geo_asn: str | None = None,
     dump_findings_path: str | None = None,
@@ -415,13 +412,11 @@ def run_jsonl_replay(
         cfg.internal_cidrs.extend(extra_internal_cidrs)
     if payload_model_path:
         cfg.payload_ml["onnx_model_path"] = payload_model_path
-    if crs_model_path:
-        cfg.crs_abuse["model_dir"] = crs_model_path
     if geo_city:
         cfg.geo["city_mmdb"] = geo_city
     if geo_asn:
         cfg.geo["asn_mmdb"] = geo_asn
-    events = load_jsonl_events(access_log, coraza_path=coraza_log)
+    events = load_jsonl_events(access_log)
     return _evaluate_events(events, cfg, warmup_frac=warmup_frac, dump_findings_path=dump_findings_path, verbose=verbose, engine=engine)
 
 
@@ -434,7 +429,6 @@ def run_nginx_replay(
     limit: int = 0,
     extra_internal_cidrs: list[str] | None = None,
     payload_model_path: str | None = None,
-    crs_model_path: str | None = None,
     geo_city: str | None = None,
     geo_asn: str | None = None,
     dump_findings_path: str | None = None,
@@ -446,8 +440,6 @@ def run_nginx_replay(
         cfg.internal_cidrs.extend(extra_internal_cidrs)
     if payload_model_path:
         cfg.payload_ml["onnx_model_path"] = payload_model_path
-    if crs_model_path:
-        cfg.crs_abuse["model_dir"] = crs_model_path
     if geo_city:
         cfg.geo["city_mmdb"] = geo_city
     if geo_asn:
@@ -475,17 +467,13 @@ def run_victorialogs_replay(
     limit: int | None = 50000,
     public_only: bool = False,
     access_tenants: list[int] | None = None,
-    coraza_tenant: int = 0,
     host: str | None = None,
     regular_min_ok: int = 5,
     ingress_query: str | None = None,
     public_pod_filter: str | None = None,
-    coraza_query: str | None = None,
-    coraza_public_pod_filter: str | None = None,
     warmup_frac: float = 0.25,
     extra_internal_cidrs: list[str] | None = None,
     payload_model_path: str | None = None,
-    crs_model_path: str | None = None,
     geo_city: str | None = None,
     geo_asn: str | None = None,
     dump_findings_path: str | None = None,
@@ -498,33 +486,26 @@ def run_victorialogs_replay(
         cfg.internal_cidrs.extend(extra_internal_cidrs)
     if payload_model_path:
         cfg.payload_ml["onnx_model_path"] = payload_model_path
-    if crs_model_path:
-        cfg.crs_abuse["model_dir"] = crs_model_path
     if geo_city:
         cfg.geo["city_mmdb"] = geo_city
     if geo_asn:
         cfg.geo["asn_mmdb"] = geo_asn
     with VictoriaLogsClient(url=url, kubeconfig=kubeconfig, namespace=namespace, service=service, port=port, verbose=verbose) as client:
-        events, corr_stats = fetch_victorialogs_events_with_stats(
+        events = fetch_victorialogs_events(
             client,
             hours=hours,
             days=days,
             limit=limit,
             public_only=public_only,
             access_tenants=access_tenants or [0, 1],
-            coraza_tenant=coraza_tenant,
             host=host,
             internal_cidrs=cfg.internal_cidrs,
             regular_min_ok=regular_min_ok,
             ingress_query=ingress_query or "gateway.ingress:=true",
             public_pod_filter=public_pod_filter or "gateway.pod:public*",
-            coraza_query=coraza_query or 'k8s.namespace.name:=gateway k8s.container.name:=envoy "Coraza:"',
-            coraza_public_pod_filter=coraza_public_pod_filter or "k8s.pod.name:public*",
             verbose=verbose,
         )
-    rep = _evaluate_events(events, cfg, warmup_frac=warmup_frac, dump_findings_path=dump_findings_path, verbose=verbose, engine=engine)
-    rep["coraza_correlation"] = corr_stats
-    return rep
+    return _evaluate_events(events, cfg, warmup_frac=warmup_frac, dump_findings_path=dump_findings_path, verbose=verbose, engine=engine)
 
 
 def _trunc(s: str, limit: int = 120) -> str:
@@ -535,7 +516,7 @@ def format_replay_report(rep: dict[str, Any]) -> str:
     lines = [
         "\n=== mtawaf Offline Replay Report ===",
         f"Events: {rep['total_events']} total ({rep['warmup_events']} warmup, {rep['evaluated_events']} evaluated)",
-        f"New detections beyond Coraza PL1 (other clients): {rep['new_detections_beyond_coraza_pl1']}",
+        f"New detections (other clients): {rep['new_detections_other_clients']}",
         f"Flagged internal/regular requests (check for FPs): {rep['regular_or_internal_flagged']}",
         "\nIntended Tiers by Client Kind:",
     ]
@@ -590,14 +571,4 @@ def format_replay_report(rep: dict[str, Any]) -> str:
         lines.append(f"Suppressed by YAML exceptions: {rep['suppressed_by_exception']}")
     if rep.get("dump_findings_path"):
         lines.append(f"Findings JSONL written to: {rep['dump_findings_path']}")
-    if rep.get("coraza_correlation"):
-        cc = rep["coraza_correlation"]
-        lines.append(
-            f"\nCoraza Correlation: {cc['attached']}/{cc['total_coraza']} attached "
-            f"(no_ip={cc['unmatched_no_ip']}, no_path={cc['unmatched_no_path']}, dt_or_host={cc['unmatched_dt_or_host']})"
-        )
-        if cc["total_coraza"] > 0 and cc["attached"] * 2 < cc["total_coraza"] and cc.get("sample_unmatched"):
-            lines.append("Sample Unmatched Coraza Records:")
-            for u in cc["sample_unmatched"]:
-                lines.append(f"  - client={u['client']} host={u['host']} uri={u['uri']} rules={u['rules']} blocked={u['blocked']}")
     return "\n".join(lines)

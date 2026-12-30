@@ -1,4 +1,4 @@
-use crate::schema::{ClientKind, DecisionExplain, DecisionTier, Reason, RequestEvent, WafBodiesMode};
+use crate::schema::{ClientKind, DecisionExplain, DecisionTier, Reason, RequestEvent};
 use ahash::AHashMap;
 use chrono::{DateTime, NaiveDate};
 use ipnet::IpNet;
@@ -24,26 +24,22 @@ pub fn parse_yaml_section<T: DeserializeOwned + Default>(val: Option<&serde_yaml
 #[repr(usize)]
 pub enum CapabilityKey {
     StaticRules = 0,
-    Crs = 1,
-    CrsDisambiguator = 2,
-    BurstAbuse = 3,
-    Protocol = 4,
-    PayloadMl = 5,
-    CapabilityBola = 6,
-    Cohort = 7,
-    ActiveDefense = 8,
-    Ueba = 9,
+    BurstAbuse = 1,
+    Protocol = 2,
+    PayloadMl = 3,
+    CapabilityBola = 4,
+    Cohort = 5,
+    ActiveDefense = 6,
+    Ueba = 7,
 }
 
 impl CapabilityKey {
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 8;
 
     #[inline]
     pub fn from_str_strict(s: &str) -> Option<Self> {
         match s {
             "static_rules" => Some(Self::StaticRules),
-            "crs" => Some(Self::Crs),
-            "crs_disambiguator" => Some(Self::CrsDisambiguator),
             "burst_abuse" => Some(Self::BurstAbuse),
             "protocol" => Some(Self::Protocol),
             "payload_ml" => Some(Self::PayloadMl),
@@ -59,8 +55,6 @@ impl CapabilityKey {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StaticRules => "static_rules",
-            Self::Crs => "crs",
-            Self::CrsDisambiguator => "crs_disambiguator",
             Self::BurstAbuse => "burst_abuse",
             Self::Protocol => "protocol",
             Self::PayloadMl => "payload_ml",
@@ -120,8 +114,6 @@ impl CapabilityTable {
             && a[5].is_none()
             && a[6].is_none()
             && a[7].is_none()
-            && a[8].is_none()
-            && a[9].is_none()
     }
 
     #[inline]
@@ -213,11 +205,11 @@ pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "shadow",
     "victorialogs",
     "geo",
-    "crs_abuse",
+    "burst_abuse",
     "ueba",
     "payload_ml",
     "protocol",
-    "embedded_coraza",
+    "body_limits",
     "capability",
     "active_defense",
     "cohort",
@@ -229,8 +221,6 @@ pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
 
 pub const CAPABILITY_KEYS: &[&str] = &[
     "static_rules",
-    "crs",
-    "crs_disambiguator",
     "burst_abuse",
     "protocol",
     "payload_ml",
@@ -252,8 +242,6 @@ pub struct PresetDef {
     pub alert: f64,
     pub watch: f64,
     pub allow_single_ueba_block: bool,
-    pub waf_bodies: WafBodiesMode,
-    pub crs_block_threshold: i64,
 }
 
 pub fn get_preset(name: &str) -> Option<PresetDef> {
@@ -263,8 +251,6 @@ pub fn get_preset(name: &str) -> Option<PresetDef> {
         "permissive" => Some(PresetDef {
             capabilities: [
                 (K::StaticRules, M::Enforce),
-                (K::Crs, M::Enforce),
-                (K::CrsDisambiguator, M::Shadow),
                 (K::BurstAbuse, M::Shadow),
                 (K::Protocol, M::Shadow),
                 (K::PayloadMl, M::Shadow),
@@ -279,14 +265,10 @@ pub fn get_preset(name: &str) -> Option<PresetDef> {
             alert: 0.38,
             watch: 0.22,
             allow_single_ueba_block: false,
-            waf_bodies: WafBodiesMode::Log,
-            crs_block_threshold: 15,
         }),
         "balanced" => Some(PresetDef {
             capabilities: [
                 (K::StaticRules, M::Enforce),
-                (K::Crs, M::Enforce),
-                (K::CrsDisambiguator, M::Enforce),
                 (K::BurstAbuse, M::Enforce),
                 (K::Protocol, M::Enforce),
                 (K::PayloadMl, M::Enforce),
@@ -301,14 +283,10 @@ pub fn get_preset(name: &str) -> Option<PresetDef> {
             alert: 0.38,
             watch: 0.22,
             allow_single_ueba_block: false,
-            waf_bodies: WafBodiesMode::Reject,
-            crs_block_threshold: 5,
         }),
         "strict" => Some(PresetDef {
             capabilities: [
                 (K::StaticRules, M::Enforce),
-                (K::Crs, M::Enforce),
-                (K::CrsDisambiguator, M::Enforce),
                 (K::BurstAbuse, M::Enforce),
                 (K::Protocol, M::Enforce),
                 (K::PayloadMl, M::Enforce),
@@ -323,8 +301,6 @@ pub fn get_preset(name: &str) -> Option<PresetDef> {
             alert: 0.32,
             watch: 0.18,
             allow_single_ueba_block: true,
-            waf_bodies: WafBodiesMode::Reject,
-            crs_block_threshold: 5,
         }),
         _ => None,
     }
@@ -400,12 +376,10 @@ fn pattern_rank(patterns: &[String]) -> i32 {
 #[inline]
 pub fn reason_capability_key(reason: &Reason) -> Option<CapabilityKey> {
     match reason.code.as_ref() {
-        "STATIC_DISALLOWED_METHOD" | "STATIC_UNSUPPORTED_ENCODING" | "STATIC_PROBE_BLOCK" => {
-            Some(CapabilityKey::StaticRules)
-        }
-        "PROTOCOL_BODY_LIMIT_EXCEEDED" | "PROTOCOL_MALFORMED_BODY" | "CORAZA_INLINE_BLOCK" => {
-            Some(CapabilityKey::Crs)
-        }
+        "STATIC_DISALLOWED_METHOD"
+        | "STATIC_UNSUPPORTED_ENCODING"
+        | "STATIC_PROBE_BLOCK"
+        | "PROTOCOL_BODY_LIMIT_EXCEEDED" => Some(CapabilityKey::StaticRules),
         _ => match reason.engine.as_ref() {
             "capability" => Some(CapabilityKey::CapabilityBola),
             other => CapabilityKey::from_str_strict(other),
@@ -693,11 +667,11 @@ pub struct PolicyConfig {
     pub state_db_path: String,
     pub internal_cidrs: Vec<String>,
     pub geo: Option<serde_yaml::Value>,
-    pub crs_abuse: Option<serde_yaml::Value>,
+    pub burst_abuse: Option<serde_yaml::Value>,
     pub ueba: Option<serde_yaml::Value>,
     pub payload_ml: Option<serde_yaml::Value>,
     pub protocol: Option<serde_yaml::Value>,
-    pub embedded_coraza: Option<serde_yaml::Value>,
+    pub body_limits: Option<serde_yaml::Value>,
     pub capability: Option<serde_yaml::Value>,
     pub active_defense: Option<serde_yaml::Value>,
     pub cohort: Option<serde_yaml::Value>,
@@ -730,11 +704,11 @@ impl Clone for PolicyConfig {
             state_db_path: self.state_db_path.clone(),
             internal_cidrs: self.internal_cidrs.clone(),
             geo: self.geo.clone(),
-            crs_abuse: self.crs_abuse.clone(),
+            burst_abuse: self.burst_abuse.clone(),
             ueba: self.ueba.clone(),
             payload_ml: self.payload_ml.clone(),
             protocol: self.protocol.clone(),
-            embedded_coraza: self.embedded_coraza.clone(),
+            body_limits: self.body_limits.clone(),
             capability: self.capability.clone(),
             active_defense: self.active_defense.clone(),
             cohort: self.cohort.clone(),
@@ -769,11 +743,11 @@ impl Default for PolicyConfig {
             state_db_path: ":memory:".into(),
             internal_cidrs: vec!["10.0.0.0/8".into(), "172.16.0.0/12".into(), "192.168.0.0/16".into()],
             geo: None,
-            crs_abuse: None,
+            burst_abuse: None,
             ueba: None,
             payload_ml: None,
             protocol: None,
-            embedded_coraza: None,
+            body_limits: None,
             capability: None,
             active_defense: None,
             cohort: None,
@@ -1020,21 +994,6 @@ impl PolicyConfig {
             }
         }
 
-        let mut emb = get("embedded_coraza").cloned();
-        if let Some(pd) = pdef {
-            let mut em = emb
-                .and_then(|v| match v {
-                    serde_yaml::Value::Mapping(m) => Some(m),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            em.entry(serde_yaml::Value::String("waf_bodies".into()))
-                .or_insert_with(|| serde_yaml::Value::String(pd.waf_bodies.as_str().into()));
-            em.entry(serde_yaml::Value::String("crs_block_threshold".into()))
-                .or_insert_with(|| serde_yaml::Value::Number(pd.crs_block_threshold.into()));
-            emb = Some(serde_yaml::Value::Mapping(em));
-        }
-
         let pf = |k: &str, d: f64| -> f64 {
             pget(k)
                 .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
@@ -1053,11 +1012,11 @@ impl PolicyConfig {
                 .to_string(),
             internal_cidrs,
             geo: get("geo").cloned(),
-            crs_abuse: get("crs_abuse").cloned(),
+            burst_abuse: get("burst_abuse").cloned(),
             ueba: get("ueba").cloned(),
             payload_ml: get("payload_ml").cloned(),
             protocol: get("protocol").cloned(),
-            embedded_coraza: emb,
+            body_limits: get("body_limits").cloned(),
             capability: get("capability").cloned(),
             active_defense: get("active_defense").cloned(),
             cohort: get("cohort").cloned(),
@@ -1250,7 +1209,7 @@ pub fn compute_bundle_sha256(config_path: &Path, override_files: &[PathBuf]) -> 
 pub fn load_merged_config_dict(
     config_path: &Path,
     overrides_dir: Option<&Path>,
-    strict: bool,
+    _strict: bool,
 ) -> Result<(serde_yaml::Value, String, Vec<PathBuf>), String> {
     let base_bytes = std::fs::read(config_path).map_err(|e| format!("reading {:?}: {e}", config_path))?;
     let base_str = std::str::from_utf8(&base_bytes).map_err(|e| format!("utf8 {:?}: {e}", config_path))?;
@@ -1265,14 +1224,7 @@ pub fn load_merged_config_dict(
     let Some(base_map) = raw_base.as_mapping() else {
         return Err(format!("{:?}: top-level YAML must be a mapping", config_path));
     };
-    if strict {
-        for k in base_map.keys() {
-            let ks = k.as_str().unwrap_or("");
-            if !KNOWN_TOP_LEVEL_KEYS.contains(&ks) {
-                return Err(format!("{:?}: unknown top-level config key: {ks}", config_path));
-            }
-        }
-    }
+    // Unknown top-level sections (e.g. retired ones) are ignored, never an error.
     let od = resolve_overrides_dir(config_path, Some(base_map), overrides_dir);
     if overrides_dir.is_some() && od.as_deref().map_or(true, |p| !p.is_dir()) {
         return Err(format!("overrides_dir does not exist or is not a directory: {:?}", overrides_dir));
@@ -1328,14 +1280,6 @@ pub fn load_merged_config_dict(
         let serde_yaml::Value::Mapping(mut ov_map) = ov_val else {
             return Err(format!("{:?}: override YAML must be a mapping", fp));
         };
-        if strict {
-            for k in ov_map.keys() {
-                let ks = k.as_str().unwrap_or("");
-                if !KNOWN_TOP_LEVEL_KEYS.contains(&ks) {
-                    return Err(format!("{:?}: unknown top-level config key: {ks}", fp));
-                }
-            }
-        }
         let fp_src = fp.to_string_lossy().into_owned();
         let exc_key = serde_yaml::Value::String("exceptions".into());
         if let Some(ev) = ov_map.remove(&exc_key) {
@@ -1416,8 +1360,6 @@ fn resolve_enforced(cfg: &PolicyConfig, intended: DecisionTier) -> DecisionTier 
 fn eval_tier_tree(
     cfg: &PolicyConfig,
     event: &RequestEvent,
-    coraza_hard_block: bool,
-    crs_score: f64,
     burst_score: f64,
     ueba_score: f64,
     payload_score: f64,
@@ -1427,9 +1369,8 @@ fn eval_tier_tree(
     capability_score: f64,
     active_defense_score: f64,
     soft_active_defense_score: f64,
-) -> (DecisionTier, &'static str, &'static str, f64, Option<f64>, &'static str, DecisionTier, f64, [(&'static str, f64); 9]) {
-    let risk_score = crs_score
-        .max(burst_score)
+) -> (DecisionTier, &'static str, &'static str, f64, Option<f64>, &'static str, DecisionTier, f64, [(&'static str, f64); 8]) {
+    let risk_score = burst_score
         .max(ueba_score)
         .max(payload_score)
         .max(protocol_score)
@@ -1437,8 +1378,7 @@ fn eval_tier_tree(
         .max(capability_score)
         .max(active_defense_score)
         .max(soft_active_defense_score);
-    let exploit_max = crs_score
-        .max(payload_score)
+    let exploit_max = payload_score
         .max(protocol_score)
         .max(capability_score)
         .max(active_defense_score);
@@ -1453,7 +1393,6 @@ fn eval_tier_tree(
         .max(soft_burst);
 
     let scores = [
-        ("crs_disambiguator", crs_score),
         ("burst_abuse", burst_score),
         ("ueba", ueba_score),
         ("payload_ml", payload_score),
@@ -1475,7 +1414,6 @@ fn eval_tier_tree(
         best_k
     };
     let exp_arr = [
-        ("crs_disambiguator", crs_score),
         ("payload_ml", payload_score),
         ("protocol", protocol_score),
         ("capability", capability_score),
@@ -1488,9 +1426,7 @@ fn eval_tier_tree(
         ("burst_abuse", soft_burst),
     ];
 
-    let (mut intended, rule, driver, value, thr) = if coraza_hard_block {
-        (DecisionTier::Block, "coraza_blocked", "coraza", event.coraza.total_score as f64, None)
-    } else if exploit_max >= cfg.block_score_threshold || (is_compound_ueba && ueba_score >= cfg.block_score_threshold) {
+    let (mut intended, rule, driver, value, thr) = if exploit_max >= cfg.block_score_threshold || (is_compound_ueba && ueba_score >= cfg.block_score_threshold) {
         if exploit_max >= cfg.block_score_threshold {
             (DecisionTier::Block, "exploit_ge_block", top_of(&exp_arr), exploit_max, Some(cfg.block_score_threshold))
         } else {
@@ -1512,7 +1448,7 @@ fn eval_tier_tree(
 
     let mut cap = "";
     let before_cap = intended;
-    if event.client_kind == ClientKind::Internal && !coraza_hard_block {
+    if event.client_kind == ClientKind::Internal {
         if matches!(intended, DecisionTier::Block | DecisionTier::Throttle) {
             intended = DecisionTier::Alert;
             cap = "internal_capped_at_alert";
@@ -1529,7 +1465,6 @@ fn eval_tier_tree(
 pub fn combine_decision(
     cfg: &PolicyConfig,
     event: &RequestEvent,
-    crs_score: f64,
     burst_score: f64,
     ueba_score: f64,
     payload_score: f64,
@@ -1558,18 +1493,14 @@ pub fn combine_decision(
         &'static str,
         DecisionTier,
         f64,
-        [(&'static str, f64); 9],
+        [(&'static str, f64); 8],
         Cow<'static, str>,
     );
 
     if cfg.capabilities.is_empty() {
-        let coraza_hard_block =
-            event.coraza.listed_block || (event.coraza.blocked && crs_score >= cfg.block_score_threshold);
         let res = eval_tier_tree(
             cfg,
             event,
-            coraza_hard_block,
-            crs_score,
             burst_score,
             ueba_score,
             payload_score,
@@ -1600,9 +1531,6 @@ pub fn combine_decision(
     } else {
         use CapabilityKey as K;
         use CapabilityMode as M;
-        let static_hard = event.coraza.listed_block;
-        let crs_hard = !static_hard && event.coraza.blocked && crs_score >= cfg.block_score_threshold;
-        let crs_disambig = if static_hard || crs_hard { 0.0 } else { crs_score };
         let is_static_code = |c: &str| {
             matches!(
                 c,
@@ -1631,18 +1559,10 @@ pub fn combine_decision(
                 M::Shadow => allow_shadow,
                 M::Off => false,
             };
-            let hard_cz = (static_hard && ok(K::StaticRules)) || (crs_hard && ok(K::Crs));
-            let c_sc = if hard_cz {
-                crs_score
-            } else if ok(K::CrsDisambiguator) {
-                crs_disambig
-            } else {
-                0.0
-            };
             let b_sc = if ok(K::BurstAbuse) { burst_score } else { 0.0 };
             let u_sc = if ok(K::Ueba) { ueba_score } else { 0.0 };
             let p_sc = if ok(K::PayloadMl) { payload_score } else { 0.0 };
-            let wb_sc = if ok(K::Crs) || ok(K::StaticRules) {
+            let wb_sc = if ok(K::StaticRules) {
                 waf_body_score
             } else {
                 0.0
@@ -1661,7 +1581,7 @@ pub fn combine_decision(
                 0.0
             })
             .max(if ok(K::Cohort) { soft_cohort_score } else { 0.0 });
-            (hard_cz, c_sc, b_sc, u_sc, p_sc, pr_sc, spr_sc, cap_sc, ad_sc, sad_sc)
+            (b_sc, u_sc, p_sc, pr_sc, spr_sc, cap_sc, ad_sc, sad_sc)
         };
 
         let ia = project(true, true);
@@ -1671,14 +1591,12 @@ pub fn combine_decision(
             ia.0,
             ia.1,
             ia.2,
+            is_compound_ueba && cm(K::Ueba) != M::Off,
             ia.3,
             ia.4,
-            is_compound_ueba && cm(K::Ueba) != M::Off,
             ia.5,
             ia.6,
             ia.7,
-            ia.8,
-            ia.9,
         );
         intended = res.0;
         rule = res.1;
@@ -1701,14 +1619,12 @@ pub fn combine_decision(
                 ea.0,
                 ea.1,
                 ea.2,
+                is_compound_ueba && cm(K::Ueba) == M::Enforce,
                 ea.3,
                 ea.4,
-                is_compound_ueba && cm(K::Ueba) == M::Enforce,
                 ea.5,
                 ea.6,
                 ea.7,
-                ea.8,
-                ea.9,
             )
             .0;
             if cfg.capabilities.any_step_up() {
@@ -1719,14 +1635,12 @@ pub fn combine_decision(
                     sa.0,
                     sa.1,
                     sa.2,
+                    is_compound_ueba && matches!(cm(K::Ueba), M::Enforce | M::StepUp),
                     sa.3,
                     sa.4,
-                    is_compound_ueba && matches!(cm(K::Ueba), M::Enforce | M::StepUp),
                     sa.5,
                     sa.6,
                     sa.7,
-                    sa.8,
-                    sa.9,
                 )
                 .0;
                 if tier_rank(tier_su) > tier_rank(DecisionTier::StepUp) {
@@ -1782,7 +1696,6 @@ pub fn apply_exceptions(
     cfg: &PolicyConfig,
     event: &RequestEvent,
     prev_route: &str,
-    crs_score: f64,
     burst_score: f64,
     ueba_score: f64,
     payload_score: f64,
@@ -1805,7 +1718,7 @@ pub fn apply_exceptions(
     }
     let mut matched_names = Vec::new();
     let mut cur_reasons = reasons;
-    let (mut c_sc, mut b_sc, mut u_sc, mut p_sc) = (crs_score, burst_score, ueba_score, payload_score);
+    let (mut b_sc, mut u_sc, mut p_sc) = (burst_score, ueba_score, payload_score);
     let (mut pr_sc, mut spr_sc) = (protocol_score, soft_protocol_score);
     let (mut cap_sc, mut ad_sc, mut sad_sc) = (capability_score, active_defense_score, soft_active_defense_score);
     let (mut co_sc, mut sco_sc, mut wb_sc) = (cohort_score, soft_cohort_score, waf_body_score);
@@ -1866,9 +1779,6 @@ pub fn apply_exceptions(
         }
         let has_eng = |e: &str| cur_reasons.iter().any(|r| r.engine.as_ref() == e);
         let has_code = |c: &str| cur_reasons.iter().any(|r| r.code.as_ref() == c);
-        if !has_eng("crs_disambiguator") && !(event.coraza.blocked || event.coraza.listed_block) {
-            c_sc = 0.0;
-        }
         if !has_eng("burst_abuse") {
             b_sc = 0.0;
         }
@@ -1882,7 +1792,7 @@ pub fn apply_exceptions(
             pr_sc = 0.0;
             spr_sc = 0.0;
             wb_sc = 0.0;
-        } else if !has_code("PROTOCOL_BODY_LIMIT_EXCEEDED") && !has_code("PROTOCOL_MALFORMED_BODY") {
+        } else if !has_code("PROTOCOL_BODY_LIMIT_EXCEEDED") {
             wb_sc = 0.0;
         }
         if !has_eng("capability") {
@@ -1902,7 +1812,6 @@ pub fn apply_exceptions(
         let (ne, ni, nr) = combine_decision(
             cfg,
             event,
-            c_sc,
             b_sc,
             u_sc,
             p_sc,
