@@ -518,7 +518,7 @@ pub fn split_path_query(raw_path: &str) -> (&str, &str) {
 pub fn normalize_route(path: &str) -> (String, String) {
     let p_raw = path.split_once('?').map(|(a, _)| a).unwrap_or(path);
     let p_raw = if p_raw.is_empty() { "/" } else { p_raw };
-    if p_raw.len() >= 6 && p_raw[..6].eq_ignore_ascii_case("/data:") {
+    if p_raw.len() >= 6 && p_raw.as_bytes()[..6].eq_ignore_ascii_case(b"/data:") {
         return ("/data:{data_uri}".to_string(), String::new());
     }
     let p_nom = if p_raw.contains(';') {
@@ -1913,7 +1913,7 @@ pub fn parse_multipart_parts_detailed(
     }
     if boundary.is_empty()
         && body.starts_with("--")
-        && body[..body.len().min(512)].contains("Content-Disposition:")
+        && body[..body.floor_char_boundary(512)].contains("Content-Disposition:")
     {
         let first_line = body.split_once('\n').map(|(a, _)| a).unwrap_or(body).trim_end_matches('\r');
         if first_line.len() > 2 {
@@ -2134,7 +2134,7 @@ pub fn extract_payload_leaves(
         let is_multipart = ct_raw.to_ascii_lowercase().contains("multipart/form-data")
             || (ct_raw.is_empty()
                 && b.starts_with("--")
-                && b[..b.len().min(512)].contains("Content-Disposition:"));
+                && b[..b.floor_char_boundary(512)].contains("Content-Disposition:"));
         if b.is_empty() {
             // skipped
         } else if is_multipart {
@@ -2349,7 +2349,7 @@ pub fn extract_response_tokens(
     if body.is_empty() {
         return Vec::new();
     }
-    let text = &body[..body.len().min(max_bytes)];
+    let text = &body[..body.floor_char_boundary(max_bytes)];
     let stripped = text.trim_start();
     if stripped.is_empty() {
         return Vec::new();
@@ -2447,13 +2447,13 @@ pub fn extract_response_tokens(
 
     if (ct.contains("xml") || stripped.starts_with('<'))
         && !ct.contains("html")
-        && !stripped[..stripped.len().min(128)]
+        && !stripped[..stripped.floor_char_boundary(128)]
             .to_ascii_lowercase()
             .starts_with("<!doctype html")
-        && !stripped[..stripped.len().min(128)]
+        && !stripped[..stripped.floor_char_boundary(128)]
             .to_ascii_lowercase()
             .starts_with("<html")
-        && !stripped[..stripped.len().min(2048)]
+        && !stripped[..stripped.floor_char_boundary(2048)]
             .to_ascii_uppercase()
             .contains("<!ENTITY")
     {
@@ -2499,6 +2499,19 @@ pub fn extract_response_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multibyte_char_across_fixed_cut_points_never_panics() {
+        // Prod 2026-12-30: a binary response starting with '<' had U+FFFD at bytes 127..130.
+        for pad in [126usize, 127, 2046, 2047] {
+            let body = format!("<{}\u{FFFD}\u{FFFD} rest", "a".repeat(pad));
+            let _ = extract_response_tokens(&body, "application/xml", 1 << 20, 64);
+            let _ = extract_response_tokens(&body, "", 129, 64);
+            let mp = format!("--{}\u{20AC}Content-Disposition:", "b".repeat(pad.min(509)));
+            let _ = parse_multipart_parts_detailed("", &mp, 64);
+        }
+        let _ = normalize_route("/data\u{20AC}x");
+    }
 
     #[test]
     fn route_normalization_and_zone_tokens() {

@@ -522,7 +522,7 @@ impl ProtocolEnvelopeEngine {
         let mut m_diff = None;
         for cand in PATH_DIFF_RE.find_iter(p) {
             if cand.as_str().len() >= 3
-                && cand.as_str()[..3].eq_ignore_ascii_case("%3f")
+                && cand.as_str().as_bytes()[..3].eq_ignore_ascii_case(b"%3f")
                 && ENCODED_OUTER_SCHEME_RE.is_match(&p[..cand.start()])
             {
                 continue;

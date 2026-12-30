@@ -1473,7 +1473,7 @@ impl CapabilityTracker {
                 let route_lbl = if !event.route_template.is_empty() {
                     event.route_template.as_str()
                 } else {
-                    &event.path[..event.path.len().min(200)]
+                    &event.path[..event.path.floor_char_boundary(200)]
                 };
                 let mut ev = Map::new();
                 ev.insert("family".into(), Value::from(family.clone()));
@@ -1651,7 +1651,7 @@ impl CapabilityTracker {
                         let route_lbl = if !event.route_template.is_empty() {
                             event.route_template.as_str()
                         } else {
-                            &event.path[..event.path.len().min(200)]
+                            &event.path[..event.path.floor_char_boundary(200)]
                         };
                         let mut ev = Map::new();
                         ev.insert("family".into(), Value::from(family.clone()));

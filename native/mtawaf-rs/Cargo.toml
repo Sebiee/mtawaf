@@ -1,6 +1,6 @@
 [package]
 name = "mtawaf-rs"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Ultra-low-latency native Rust hot data plane for mtawaf"
