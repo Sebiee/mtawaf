@@ -417,6 +417,19 @@ class MtawafExtProcService:
             imm.headers.CopyFrom(make_header_mutation(set_headers=extra_headers))
         return t["ProcessingResponse"](immediate_response=imm)
 
+    def _block_response_for(self, dec: Decision, event: RequestEvent | None) -> tuple[int, str]:
+        codes = {r.code for r in dec.reasons}
+        if "PROTOCOL_BODY_LIMIT_EXCEEDED" in codes:
+            return 413, "Payload Too Large"
+        if "PROTOCOL_MALFORMED_BODY" in codes:
+            return 400, "Malformed Request Body"
+        if "STATIC_DISALLOWED_METHOD" in codes:
+            return 405, "Method Not Allowed"
+        if "STATIC_UNSUPPORTED_ENCODING" in codes:
+            return 415, "Unsupported Media Type"
+        status_code = int(self.cfg.block_status_code)
+        return status_code, ("Not Acceptable" if status_code == 406 else "Forbidden by mtawaf")
+
     def _build_request_action_response(
         self,
         dec: Decision,
@@ -433,18 +446,7 @@ class MtawafExtProcService:
 
         if dec.tier == DecisionTier.BLOCK:
             self.blocked_total += 1
-            codes = {r.code for r in dec.reasons}
-            if "PROTOCOL_BODY_LIMIT_EXCEEDED" in codes:
-                status_code, msg = 413, "Payload Too Large"
-            elif "PROTOCOL_MALFORMED_BODY" in codes:
-                status_code, msg = 400, "Malformed Request Body"
-            elif "STATIC_DISALLOWED_METHOD" in codes:
-                status_code, msg = 405, "Method Not Allowed"
-            elif "STATIC_UNSUPPORTED_ENCODING" in codes:
-                status_code, msg = 415, "Unsupported Media Type"
-            else:
-                status_code = int(self.cfg.block_status_code)
-                msg = "Not Acceptable" if status_code == 406 else "Forbidden by mtawaf"
+            status_code, msg = self._block_response_for(dec, event)
             return self._immediate_response(
                 status_code,
                 msg,
@@ -564,6 +566,9 @@ class MtawafExtProcService:
                                 precompute_ms=pre_ms,
                             )
                             last_intended_tier = dec.intended_tier
+                            if not obs and dec.tier == DecisionTier.BLOCK:
+                                blk_status, _ = self._block_response_for(dec, event)
+                                self.pipeline.observe_self_block(event, blk_status)
                             self.requests_total += 1
                             self._emit_finding(dec)
                         req_evaluated = True
@@ -670,6 +675,9 @@ class MtawafExtProcService:
                                     precompute_ms=pre_ms,
                                 )
                                 last_intended_tier = dec.intended_tier
+                                if not obs and dec.tier == DecisionTier.BLOCK:
+                                    blk_status, _ = self._block_response_for(dec, event)
+                                    self.pipeline.observe_self_block(event, blk_status)
                                 self.requests_total += 1
                                 self._emit_finding(dec)
                             req_evaluated = True

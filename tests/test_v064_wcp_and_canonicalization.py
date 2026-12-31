@@ -92,3 +92,77 @@ def test_extract_payload_leaves_preserves_overlong_and_shellshock_confirmed() ->
 
     # Shellshock must be confirmed by the verifier
     assert verify_strict_zone_invariants("ARGS_GET:p", "() { :; }; /bin/eject").action == "confirm_attack"
+
+
+def test_rfc3629_and_cve2000_0884_nibble_overflow_python_rust_parity() -> None:
+    from mtawaf.native_engine import NativeMtawafPipeline, find_native_library
+    from mtawaf.normalizer import extract_payload_leaves
+
+    cases = [
+        ("..%e0%81%9c..%e0%81%9cwindows%e0%81%9cwin.ini", r"..\..\windows\win.ini"),
+        ("..%bg%qf..%bg%qfetc%bg%qfpasswd", "../../etc/passwd"),
+        ("..%c0%qf..%c0%9vetc%c0%qfhosts", "../../etc/hosts"),
+        ("..%c1%pc..%c1%8swindows%c1%pcsystem32%c1%pcdrivers%c1%pcetc%c1%pchosts", r"..\..\windows\system32\drivers\etc\hosts"),
+        ("..%e0%80%qf..%e0%81%pcwin.ini", "../..\\win.ini"),
+        ("..%af..%afetc/passwd", "../../etc/passwd"),
+        ("..%2525252f..%2525252fetc/passwd", "../../etc/passwd"),
+    ]
+    for raw_q, expected in cases:
+        ev_g = RequestEvent(ts=1.0, client_ip="192.0.2.10", method="GET", host="bench.local", path="/", query=f"p={raw_q}")
+        vals_g = [v for z, v in extract_payload_leaves(ev_g) if z == "ARGS_GET:p"]
+        assert vals_g == [expected], f"GET {raw_q!r} -> {vals_g!r} != {expected!r}"
+
+        ev_p = RequestEvent(
+            ts=1.0,
+            client_ip="192.0.2.10",
+            method="POST",
+            host="bench.local",
+            path="/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=f"p={raw_q}",
+        )
+        vals_p = [v for z, v in extract_payload_leaves(ev_p) if z == "ARGS_POST:p"]
+        assert vals_p == [expected], f"POST {raw_q!r} -> {vals_p!r} != {expected!r}"
+
+    # Benign percent tokens must remain completely untouched
+    for benign_q in ("50%off%sale", "100%+guaranteed"):
+        ev_b = RequestEvent(ts=1.0, client_ip="192.0.2.11", method="GET", host="bench.local", path="/", query=f"q={benign_q}")
+        vals_b = [v for z, v in extract_payload_leaves(ev_b) if z == "ARGS_GET:q"]
+        assert vals_b and "\ufffd" not in vals_b[0]
+
+    # Linear-time O(N) block-comment folding (zero ReDoS on truncated star banners + >256B body)
+    import time
+
+    banner = "/*" + ("*" * 48) + ("a" * 350) + " /* tail */"
+    t0 = time.perf_counter()
+    folded = canonicalize_leaf("ARGS_POST:doc", banner)
+    assert (time.perf_counter() - t0) < 0.02 and "/* tail */" not in folded
+
+    from pathlib import Path
+
+    if find_native_library() is not None and Path("models/payload_v14").is_dir():
+        with NativeMtawafPipeline(
+            {
+                "shadow_mode": False,
+                "state_db_path": ":memory:",
+                "payload_ml": {"enabled": True, "onnx_model_path": "models/payload_v14"},
+                "cohort": {"enabled": False},
+                "active_defense": {"enabled": False},
+            }
+        ) as pipe:
+            for raw_q, _ in cases:
+                dec = pipe.process_event(
+                    {
+                        "ts": 1700000000.0,
+                        "client_ip": "198.51.100.77",
+                        "method": "POST",
+                        "host": "bench.local",
+                        "path": "/lookup",
+                        "query": "",
+                        "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                        "body": f"p={raw_q}",
+                        "user_agent": "Mozilla/5.0",
+                        "client_kind": "other",
+                    }
+                )
+                assert dec["tier"] == "block", f"Rust pipeline failed to block {raw_q!r}: {dec}"

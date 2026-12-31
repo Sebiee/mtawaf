@@ -1,0 +1,25 @@
+{
+  "schema_version": "mtawaf.request_graph.v2",
+  "arch": "RequestGraphNetV2",
+  "max_bytes": 384,
+  "max_leaves": 8,
+  "parameters": 447745,
+  "temperature": 0.8,
+  "default_model": "request_graph.onnx",
+  "alert_threshold": 0.75,
+  "block_threshold": 0.94,
+  "sha256": {
+    "request_graph.onnx": "3a4e51fba3b03d0b463e7c0575eb122c0778ecf34a5be46e83fe6fc9224304c2"
+  },
+  "metrics": {
+    "val_auc": 1.0,
+    "test_auc": 1.0,
+    "test_tpr_at_alert": 1.0,
+    "test_fpr_at_alert": 0.0,
+    "test_tpr_at_block": 1.0,
+    "test_fpr_at_block": 0.0,
+    "ort_max_abs_diff": 1e-06,
+    "cpu_b1_l128_p50_us": 638.2,
+    "cpu_b1_l128_p99_us": 722.9
+  }
+}

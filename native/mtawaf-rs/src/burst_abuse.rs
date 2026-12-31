@@ -34,6 +34,42 @@ fn uuid_re() -> &'static Regex {
     })
 }
 
+fn idor_ordinal_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^([A-Za-z0-9]{1,12}[-_])?(\d{1,16})$").unwrap())
+}
+
+fn idor_seq_density(ids: &[String], max_step: u64) -> f64 {
+    if ids.len() <= 1 {
+        return 0.0;
+    }
+    let mut by_pfx: AHashMap<String, Vec<u64>> = AHashMap::new();
+    for oid in ids {
+        if let Some(caps) = idor_ordinal_re().captures(oid) {
+            if let Some(num) = caps.get(2).and_then(|m| m.as_str().parse::<u64>().ok()) {
+                let pfx = caps.get(1).map_or(String::new(), |m| m.as_str().to_ascii_uppercase());
+                by_pfx.entry(pfx).or_default().push(num);
+            }
+        }
+    }
+    let mut seq_steps = 0usize;
+    for vals in by_pfx.values_mut() {
+        vals.sort_unstable();
+        for pair in vals.windows(2) {
+            let d = pair[1].saturating_sub(pair[0]);
+            if d > 0 && d <= max_step {
+                seq_steps += 1;
+            }
+        }
+    }
+    seq_steps as f64 / (ids.len() - 1) as f64
+}
+
+#[inline]
+fn is_crash_5xx(status: i32, attack_score: i32) -> bool {
+    status == 500 || (status == 502 && attack_score > 0)
+}
+
 fn is_opaque_high_entropy_id(res_id: &str) -> bool {
     if res_id.is_empty() {
         return false;
@@ -393,7 +429,7 @@ impl ActorWindow {
     fn dec(&mut self, e: &WinEvent) {
         if (400..500).contains(&e.status) {
             self.n_4xx = self.n_4xx.saturating_sub(1);
-        } else if (500..600).contains(&e.status) {
+        } else if is_crash_5xx(e.status, e.attack_score) {
             self.n_5xx = self.n_5xx.saturating_sub(1);
         }
         if e.attack_score > 0 {
@@ -421,7 +457,7 @@ impl ActorWindow {
         }
         if (400..500).contains(&ev.status) {
             self.n_4xx += 1;
-        } else if (500..600).contains(&ev.status) {
+        } else if is_crash_5xx(ev.status, ev.attack_score) {
             self.n_5xx += 1;
         }
         if ev.attack_score > 0 {
@@ -850,35 +886,41 @@ impl BurstAbuseTracker {
                         ));
                     }
                 } else if ids_on_route.len() >= eff_thr {
-                    if err_40x >= 0.15 || write_ratio < 0.50 || ids_on_route.len() >= (eff_thr * 3).max(45) {
-                        let sc = (0.70 + 0.01 * (ids_on_route.len().saturating_sub(eff_thr)) as f64).min(0.82);
-                        max_score = max_score.max(sc);
-                        reasons.push(Reason::with_evidence(
-                            "burst_abuse",
-                            "IDOR_ENUMERATION",
-                            sc,
-                            format!(
-                                "Enumerated {} distinct IDs on {route} within {}s (thr={eff_thr})",
-                                ids_on_route.len(),
-                                self.long_win as i64
-                            ),
-                            make_idor_ev("ids", eff_thr),
-                        ));
-                    } else {
-                        let sc = 0.56;
-                        max_score = max_score.max(sc);
-                        reasons.push(Reason::with_evidence(
-                            "burst_abuse",
-                            "IDOR_SEQUENTIAL_WRITE_BURST",
-                            sc,
-                            format!(
-                                "Cold-start client wrote {} sequential/low-entropy IDs on {route} within {}s with low error rate ({:.0}%, thr={eff_thr})",
-                                ids_on_route.len(),
-                                self.long_win as i64,
-                                err_40x * 100.0
-                            ),
-                            make_idor_ev("sequential_writes", eff_thr),
-                        ));
+                    let err_authz = route_evs.iter().filter(|e| matches!(e.status, 401 | 403)).count();
+                    let seq_density = idor_seq_density(&ids_on_route, 5);
+                    let sparse_clean_partner =
+                        err_40x < 0.10 && err_authz == 0 && w.n_attack == 0 && seq_density < 0.40;
+                    if !sparse_clean_partner {
+                        if err_40x >= 0.15 || write_ratio < 0.50 || ids_on_route.len() >= (eff_thr * 3).max(45) {
+                            let sc = (0.70 + 0.01 * (ids_on_route.len().saturating_sub(eff_thr)) as f64).min(0.82);
+                            max_score = max_score.max(sc);
+                            reasons.push(Reason::with_evidence(
+                                "burst_abuse",
+                                "IDOR_ENUMERATION",
+                                sc,
+                                format!(
+                                    "Enumerated {} distinct IDs on {route} within {}s (thr={eff_thr})",
+                                    ids_on_route.len(),
+                                    self.long_win as i64
+                                ),
+                                make_idor_ev("ids", eff_thr),
+                            ));
+                        } else {
+                            let sc = 0.56;
+                            max_score = max_score.max(sc);
+                            reasons.push(Reason::with_evidence(
+                                "burst_abuse",
+                                "IDOR_SEQUENTIAL_WRITE_BURST",
+                                sc,
+                                format!(
+                                    "Cold-start client wrote {} sequential/low-entropy IDs on {route} within {}s with low error rate ({:.0}%, thr={eff_thr})",
+                                    ids_on_route.len(),
+                                    self.long_win as i64,
+                                    err_40x * 100.0
+                                ),
+                                make_idor_ev("sequential_writes", eff_thr),
+                            ));
+                        }
                     }
                 }
             }
@@ -963,7 +1005,7 @@ impl BurstAbuseTracker {
                     break;
                 }
                 n_short += 1;
-                if (500..600).contains(&e.status) {
+                if is_crash_5xx(e.status, e.attack_score) {
                     n_5xx_short += 1;
                 }
             }
@@ -979,7 +1021,7 @@ impl BurstAbuseTracker {
                 ev.insert("host_5xx_rate".into(), Value::from(round_n(host_5xx_rate, 3)));
                 ev.insert(
                     "events".into(),
-                    Value::Array(w.window_events_json(ts, cutoff_short, 12, |e| (500..600).contains(&e.status))),
+                    Value::Array(w.window_events_json(ts, cutoff_short, 12, |e| is_crash_5xx(e.status, e.attack_score))),
                 );
                 reasons.push(Reason::with_evidence(
                     "burst_abuse",

@@ -116,7 +116,7 @@ static FILENAME_TRAVERSAL_OR_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
 static URI_ATTR_BREAKOUT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"["']\s*[A-Za-z][A-Za-z0-9_:-]{0,24}\s*=\s*["']"#).unwrap());
 static STRICT_JSON_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:["']?(?:__proto__|constructor\s*(?:\.|["']\s*:\s*\{\s*["']prototype))["']?|(?:^|[\[\."'])\$(?:where|function|accumulator|ne|gt|gte|lt|lte|nin|regex|expr)(?:$|[\]\."':]))"#)
+    Regex::new(r#"(?i)(?:["']?(?:__proto__|constructor\s*(?:\.|\[["']?prototype|["']\s*:\s*\{\s*["']prototype))["']?|(?:\.|\[)__proto__(?:\.|\]|$)|class\.module\.classloader|(?:^|[\[\."'])\$(?:where|function|accumulator|ne|gt|gte|lt|lte|nin|regex|expr)(?:$|[\]\."':]))"#)
         .unwrap()
 });
 static SVG_EXT_SSRF_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -135,7 +135,10 @@ static STANDALONE_BACKTICK_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 static UNICODE_CRLF_TRUNC_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new("[\u{560d}\u{ff0d}\u{010d}\u{020d}][\u{560a}\u{ff0a}\u{010a}\u{020a}]").unwrap()
+    Regex::new("[\u{560d}\u{ff0d}\u{010d}\u{020d}\u{560a}\u{ff0a}\u{010a}\u{020a}]{2}|[\u{560d}\u{ff0d}\u{010d}\u{020d}\u{560a}\u{ff0a}\u{010a}\u{020a}]\\s*[A-Za-z][A-Za-z0-9-]{1,32}\\s*:").unwrap()
+});
+static DOUBLE_CRLF_BODY_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\r\n\r\n|\n\n)\s*(?:<(?:!doctype|html|head|body|script|svg|img|iframe|meta)\b|HTTP/1\.[01]\s+\d{3})").unwrap()
 });
 static UTF7_BYPASS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)<\?xml[^>]{0,120}\bencoding\s*=\s*["']?utf-7\b|\+ADw-(?:!DOCTYPE|!ENTITY|script|iframe|svg|img|body)\b|\+ADwAIQ-(?:DOCTYPE|ENTITY)\b"#)
@@ -481,6 +484,9 @@ pub fn verify_strict_zone_invariants(zone: &str, text: &str) -> VerifierVerdict 
                     return VerifierVerdict::confirm("crlf_header_or_smtp_splitting", 0.999);
                 }
             } else {
+                if DOUBLE_CRLF_BODY_SPLIT_RE.is_match(text) {
+                    return VerifierVerdict::confirm("crlf_response_body_splitting", 0.999);
+                }
                 if (contains_ascii_ci(text, "set-cookie:")
                     || contains_ascii_ci(text, "location:")
                     || contains_ascii_ci(text, "content-length:")

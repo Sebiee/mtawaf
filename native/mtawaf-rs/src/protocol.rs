@@ -112,12 +112,48 @@ static NATIVE_STATIC_URI_RE: LazyLock<Regex> = LazyLock::new(|| {
 static STATIC_BR_ENC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|,)\s*br\s*(?:,|$)").unwrap());
 static ENCODED_HDR_CRLF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:%(?:25)?0[ad]\s*(?:set-cookie|location|content-length|content-type|transfer-encoding|http/1\.[01]|x-[a-z0-9-]+\s*:)|%(?:e5%98%8[ad]|ef%bc%8[da]|c4%8[da]))")
+    Regex::new(r"(?i)(?:%(?:25)?0[ad]\s*(?:set-cookie|location|content-length|content-type|transfer-encoding|refresh|access-control-allow-[a-z-]+|content-security-policy|cache-control|content-disposition|www-authenticate|pragma|bcc|cc|reply-to|http/1\.[01]|x-[a-z0-9-]+\s*:)|%(?:25)?0d%(?:25)?0a%(?:25)?0d%(?:25)?0a\s*(?:<|%3c|http/)|%(?:e5%98%8[ad]|ef%bc%8[da]|c4%8[da]))")
         .unwrap()
 });
 static UNICODE_HDR_CRLF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new("[\u{560d}\u{ff0d}\u{010d}\u{020d}][\u{560a}\u{ff0a}\u{010a}\u{020a}]").unwrap()
+    Regex::new("[\u{560d}\u{ff0d}\u{010d}\u{020d}\u{560a}\u{ff0a}\u{010a}\u{020a}]{2}|[\u{560d}\u{ff0d}\u{010d}\u{020d}\u{560a}\u{ff0a}\u{010a}\u{020a}]\\s*[A-Za-z][A-Za-z0-9-]{1,32}\\s*:").unwrap()
 });
+
+fn is_range_amplification(range_val: &str) -> (bool, usize, usize) {
+    let rv = range_val.trim().to_ascii_lowercase();
+    let Some(spec_part) = rv.strip_prefix("bytes=") else {
+        return (false, 0, 0);
+    };
+    let mut n_specs = 0usize;
+    let mut inverted = 0usize;
+    let mut commas = 0usize;
+    for b in rv.bytes() {
+        if b == b',' {
+            commas += 1;
+        }
+    }
+    for sp in spec_part.split(',') {
+        let s = sp.trim();
+        if s.is_empty() {
+            continue;
+        }
+        n_specs += 1;
+        if let Some((a, b)) = s.split_once('-') {
+            if !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+            {
+                if let (Ok(an), Ok(bn)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                    if an > bn {
+                        inverted += 1;
+                    }
+                }
+            }
+        }
+    }
+    (commas >= 10 || inverted >= 4, n_specs, inverted)
+}
 static PHPCGI_ARG_INJ_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^(?:-|%2d|%ad)\s*[dsr]\b|(?:^|[+&%20])(?:-|%2d|%ad)d(?:%20|\+|\s)*(?:allow_url_include|auto_prepend_file|safe_mode|suhosin|disable_functions))")
         .unwrap()
@@ -691,6 +727,20 @@ impl ProtocolEnvelopeEngine {
 
         // 4. High-bit / invalid UTF-8 + metachar bypass
         let target_pq = if !q.is_empty() { format!("{p}?{q}") } else { p.to_string() };
+        if ENCODED_HDR_CRLF_RE.is_match(&target_pq) || UNICODE_HDR_CRLF_RE.is_match(&target_pq) {
+            hard_score = hard_score.max(0.88);
+            let sample = safe_log_snippet(&target_pq, 180);
+            let mut ev = Map::new();
+            ev.insert("in".into(), Value::String("request_target".into()));
+            reasons.push(Reason::new(
+                "protocol",
+                "PROTOCOL_HEADER_CONTROL_CHARS",
+                0.88,
+                "Request target contains encoded or Unicode CRLF splitting sequence",
+                sample,
+                ev,
+            ));
+        }
         if let Some((hb_text, hb_off)) = find_invalid_high_bit_or_ctrl(&target_pq) {
             if let Some(m_meta) = BYPASS_META_RE.find(&target_pq) {
                 hard_score = hard_score.max(0.76);
@@ -862,7 +912,53 @@ impl ProtocolEnvelopeEngine {
                         sample,
                         ev,
                     ));
-                } else if matches!(hkl.as_str(), "x-original-url" | "x-rewrite-url") && event.client_kind != ClientKind::Internal {
+                } else if hkl == "proxy" && event.client_kind != ClientKind::Internal && !hv.trim().is_empty() {
+                    hard_score = hard_score.max(0.92);
+                    let sample = safe_log_snippet(&format!("{hk}: {hv}"), 180);
+                    let mut ev = Map::new();
+                    ev.insert("header".into(), Value::String(hkl));
+                    reasons.push(Reason::new(
+                        "protocol",
+                        "PROTOCOL_AUTH_BYPASS_HEADER",
+                        0.92,
+                        "External client supplied Proxy header (HTTPoxy CVE-2016-5385)",
+                        sample,
+                        ev,
+                    ));
+                } else if matches!(
+                    hkl.as_str(),
+                    "x-http-method-override" | "x-method-override" | "x-http-method"
+                ) && !hv.trim().is_empty()
+                {
+                    let ov_m = hv.trim().to_ascii_uppercase();
+                    let req_m = if event.method.is_empty() {
+                        "GET".to_string()
+                    } else {
+                        event.method.to_ascii_uppercase()
+                    };
+                    if !NATIVE_ALLOWED_METHODS.contains(&ov_m.as_str())
+                        || (matches!(req_m.as_str(), "GET" | "HEAD")
+                            && matches!(ov_m.as_str(), "POST" | "PUT" | "PATCH" | "DELETE"))
+                    {
+                        hard_score = hard_score.max(0.90);
+                        let sample = safe_log_snippet(&format!("{hk}: {hv}"), 180);
+                        let mut ev = Map::new();
+                        ev.insert("header".into(), Value::String(hkl));
+                        ev.insert("override_method".into(), Value::String(ov_m.clone()));
+                        reasons.push(Reason::new(
+                            "protocol",
+                            "PROTOCOL_AUTH_BYPASS_HEADER",
+                            0.90,
+                            format!("Disallowed or mutating method override ({req_m} -> {ov_m})"),
+                            sample,
+                            ev,
+                        ));
+                    }
+                } else if matches!(
+                    hkl.as_str(),
+                    "x-original-url" | "x-rewrite-url" | "x-forwarded-url" | "x-original-uri" | "x-rewrite-uri"
+                ) && event.client_kind != ClientKind::Internal
+                {
                     let ov_path = hv.trim().split_once('?').map(|(a, _)| a).unwrap_or(hv.trim());
                     if !ov_path.is_empty() && ov_path != (if p.is_empty() { "/" } else { p }) {
                         hard_score = hard_score.max(0.92);
@@ -915,18 +1011,18 @@ impl ProtocolEnvelopeEngine {
                         ev,
                     ));
                 } else if hkl == "range" {
-                    let r_val = hv.trim().to_ascii_lowercase();
-                    if r_val.starts_with("bytes=") && r_val.bytes().filter(|&b| b == b',').count() >= 19 {
-                        let cnt = r_val.bytes().filter(|&b| b == b',').count() + 1;
+                    let (is_amp, cnt, n_inv) = is_range_amplification(hv);
+                    if is_amp {
                         hard_score = hard_score.max(0.88);
                         let sample = safe_log_snippet(&format!("{hk}: {hv}"), 180);
                         let mut ev = Map::new();
                         ev.insert("ranges".into(), Value::from(cnt));
+                        ev.insert("inverted".into(), Value::from(n_inv));
                         reasons.push(Reason::new(
                             "protocol",
                             "PROTOCOL_RANGE_AMPLIFICATION",
                             0.88,
-                            format!("Excessive HTTP Range byte-range specs ({cnt} ranges)"),
+                            format!("Excessive or inverted HTTP Range byte-range specs ({cnt} ranges, {n_inv} inverted)"),
                             sample,
                             ev,
                         ));

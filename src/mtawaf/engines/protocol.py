@@ -119,9 +119,26 @@ _NATIVE_STATIC_URI_RE = re.compile(
 )
 _STATIC_BR_ENC_RE = re.compile(r"(?i)(?:^|,)\s*br\s*(?:,|$)")
 _ENCODED_HDR_CRLF_RE = re.compile(
-    r"(?i)(?:%(?:25)?0[ad]\s*(?:set-cookie|location|content-length|content-type|transfer-encoding|http/1\.[01]|x-[a-z0-9-]+\s*:)|%(?:e5%98%8[ad]|ef%bc%8[da]|c4%8[da]))"
+    r"(?i)(?:%(?:25)?0[ad]\s*(?:set-cookie|location|content-length|content-type|transfer-encoding|refresh|access-control-allow-[a-z-]+|content-security-policy|cache-control|content-disposition|www-authenticate|pragma|bcc|cc|reply-to|http/1\.[01]|x-[a-z0-9-]+\s*:)|%(?:25)?0d%(?:25)?0a%(?:25)?0d%(?:25)?0a\s*(?:<|%3c|http/)|%(?:e5%98%8[ad]|ef%bc%8[da]|c4%8[da]))"
 )
-_UNICODE_HDR_CRLF_RE = re.compile(r"[\u560d\uff0d\u010d\u020d][\u560a\uff0a\u010a\u020a]")
+_UNICODE_HDR_CRLF_RE = re.compile(
+    r"[\u560d\uff0d\u010d\u020d\u560a\uff0a\u010a\u020a]{2}|[\u560d\uff0d\u010d\u020d\u560a\uff0a\u010a\u020a]\s*[A-Za-z][A-Za-z0-9-]{1,32}\s*:"
+)
+
+
+def _is_range_amplification(range_val: str) -> tuple[bool, int, int]:
+    rv = range_val.strip().lower()
+    if not rv.startswith("bytes="):
+        return False, 0, 0
+    spec_part = rv[6:]
+    specs = [s.strip() for s in spec_part.split(",") if s.strip()]
+    inverted = 0
+    for sp in specs:
+        if "-" in sp:
+            a, b = sp.split("-", 1)
+            if a.isdigit() and b.isdigit() and int(a) > int(b):
+                inverted += 1
+    return (rv.count(",") >= 10 or inverted >= 4), len(specs), inverted
 _PHPCGI_ARG_INJ_RE = re.compile(
     r"(?i)(?:^(?:-|%2d|%ad)\s*[dsr]\b|(?:^|[+&%20])(?:-|%2d|%ad)d(?:%20|\+|\s)*(?:allow_url_include|auto_prepend_file|safe_mode|suhosin|disable_functions))"
 )
@@ -457,6 +474,19 @@ class ProtocolEnvelopeEngine:
                     )
 
         target_pq = f"{p}?{q}" if q else p
+        if _ENCODED_HDR_CRLF_RE.search(target_pq) or _UNICODE_HDR_CRLF_RE.search(target_pq):
+            hard_score = max(hard_score, 0.88)
+            sample = safe_log_snippet(target_pq, 180)
+            reasons.append(
+                Reason(
+                    engine="protocol",
+                    code="PROTOCOL_HEADER_CONTROL_CHARS",
+                    score=0.88,
+                    detail="Request target contains encoded or Unicode CRLF splitting sequence",
+                    sample=sample,
+                    evidence={"in": "request_target"},
+                )
+            )
         hb_hit = _find_invalid_high_bit_or_ctrl(target_pq)
         m_meta = _BYPASS_META_RE.search(target_pq) if hb_hit else None
         if hb_hit and m_meta:
@@ -574,7 +604,38 @@ class ProtocolEnvelopeEngine:
                             evidence={"header": hkl},
                         )
                     )
-                elif hkl in {"x-original-url", "x-rewrite-url"} and event.client_kind != "internal":
+                elif hkl == "proxy" and event.client_kind != "internal" and str(hv).strip():
+                    hard_score = max(hard_score, 0.92)
+                    sample = safe_log_snippet(f"{hk}: {hv}", 180)
+                    reasons.append(
+                        Reason(
+                            engine="protocol",
+                            code="PROTOCOL_AUTH_BYPASS_HEADER",
+                            score=0.92,
+                            detail="External client supplied Proxy header (HTTPoxy CVE-2016-5385)",
+                            sample=sample,
+                            evidence={"header": hkl},
+                        )
+                    )
+                elif hkl in {"x-http-method-override", "x-method-override", "x-http-method"} and str(hv).strip():
+                    ov_m = str(hv).strip().upper()
+                    req_m = (event.method or "GET").upper()
+                    if ov_m not in _NATIVE_ALLOWED_METHODS or (
+                        req_m in {"GET", "HEAD"} and ov_m in {"POST", "PUT", "PATCH", "DELETE"}
+                    ):
+                        hard_score = max(hard_score, 0.90)
+                        sample = safe_log_snippet(f"{hk}: {hv}", 180)
+                        reasons.append(
+                            Reason(
+                                engine="protocol",
+                                code="PROTOCOL_AUTH_BYPASS_HEADER",
+                                score=0.90,
+                                detail=f"Disallowed or mutating method override ({req_m} -> {ov_m})",
+                                sample=sample,
+                                evidence={"header": hkl, "override_method": ov_m},
+                            )
+                        )
+                elif hkl in {"x-original-url", "x-rewrite-url", "x-forwarded-url", "x-original-uri", "x-rewrite-uri"} and event.client_kind != "internal":
                     ov_path = str(hv).strip().split("?", 1)[0]
                     if ov_path and ov_path != (p or "/"):
                         hard_score = max(hard_score, 0.92)
@@ -621,8 +682,8 @@ class ProtocolEnvelopeEngine:
                         )
                     )
                 elif hkl == "range":
-                    r_val = str(hv).strip().lower()
-                    if r_val.startswith("bytes=") and r_val.count(",") >= 19:
+                    is_amp, n_ranges, n_inv = _is_range_amplification(str(hv))
+                    if is_amp:
                         hard_score = max(hard_score, 0.88)
                         sample = safe_log_snippet(f"{hk}: {hv}", 180)
                         reasons.append(
@@ -630,9 +691,9 @@ class ProtocolEnvelopeEngine:
                                 engine="protocol",
                                 code="PROTOCOL_RANGE_AMPLIFICATION",
                                 score=0.88,
-                                detail=f"Excessive HTTP Range byte-range specs ({r_val.count(',') + 1} ranges)",
+                                detail=f"Excessive or inverted HTTP Range byte-range specs ({n_ranges} ranges, {n_inv} inverted)",
                                 sample=sample,
-                                evidence={"ranges": r_val.count(",") + 1},
+                                evidence={"ranges": n_ranges, "inverted": n_inv},
                             )
                         )
 

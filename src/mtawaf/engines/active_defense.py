@@ -245,6 +245,8 @@ class ActiveDefenseEngine:
     ) -> bool:
         if action not in {"block", "step_up"}:
             return False
+        if predicate.targets_public_get_entrypoint():
+            return False
         key = predicate.key()
         ttl = self.cohort_ttl_sec if ttl_sec is None else int(ttl_sec)
         exp = float(now_ts) + ttl
@@ -422,10 +424,26 @@ class ActiveDefenseEngine:
     def is_browser_request(event: RequestEvent) -> bool:
         if event.method.upper() not in {"GET", "HEAD"}:
             return False
+        if event.bearer_principal:
+            return False
+        saw_html_accept = False
         for hk, hv in event.headers.items():
-            if hk.lower() == "accept" and "text/html" in hv.lower():
-                return True
-        return False
+            hl = hk.lower()
+            if hl == "accept" and "text/html" in hv.lower():
+                saw_html_accept = True
+            elif hl in {"authorization", "x-api-key"} and hv.strip():
+                return False
+            elif hl == "x-requested-with" and hv.strip().lower() == "xmlhttprequest":
+                return False
+            elif hl == "sec-fetch-mode" and hv.strip().lower() not in {"", "navigate", "nested-navigate"}:
+                return False
+        if not saw_html_accept:
+            return False
+        if event.user_agent:
+            ua_l = event.user_agent.lower()
+            if "mozilla/" not in ua_l and "opera/" not in ua_l:
+                return False
+        return True
 
     def issue_pow_challenge(self, event: RequestEvent, risk_score: float = 0.55) -> tuple[str, int]:
         diff = self.pow_difficulty + (2 if risk_score >= 0.70 else 0)
@@ -571,6 +589,8 @@ class ActiveDefenseEngine:
                 if now > exp:
                     continue
                 pred = TrafficPredicate.from_dict(row["predicate"])
+                if pred.targets_public_get_entrypoint():
+                    continue
                 action = str(row["action"])
                 if action not in {"block", "step_up"}:
                     continue

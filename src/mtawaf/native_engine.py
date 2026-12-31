@@ -147,6 +147,8 @@ class NativeMtawafPipeline:
         L.mtawaf_rs_observe_response_body.restype = ctypes.c_void_p
         L.mtawaf_rs_observe_upstream_block.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
         L.mtawaf_rs_observe_upstream_block.restype = ctypes.c_int
+        L.mtawaf_rs_observe_self_block.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        L.mtawaf_rs_observe_self_block.restype = ctypes.c_int
         L.mtawaf_rs_checkpoint.argtypes = [ctypes.c_void_p]
         L.mtawaf_rs_checkpoint.restype = ctypes.c_int
         L.mtawaf_rs_metrics.argtypes = [ctypes.c_void_p]
@@ -241,6 +243,9 @@ class NativeMtawafPipeline:
 
     def observe_upstream_block(self, event: RequestEvent | dict[str, Any], status: int) -> None:
         self._lib.mtawaf_rs_observe_upstream_block(self._require_handle(), _event_to_json(event), int(status))
+
+    def observe_self_block(self, event: RequestEvent | dict[str, Any], status: int = 403) -> None:
+        self._lib.mtawaf_rs_observe_self_block(self._require_handle(), _event_to_json(event), int(status))
 
     def reload(self, cfg: dict[str, Any] | str | Path) -> bool:
         raw = str(cfg) if isinstance(cfg, (str, Path)) else yaml.safe_dump(cfg)

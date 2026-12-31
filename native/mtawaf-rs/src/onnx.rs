@@ -47,6 +47,7 @@ type FnGetDimensions = extern "C" fn(*const c_void, *mut i64, usize) -> *mut c_v
 type FnCreateCpuMemoryInfo = extern "C" fn(c_int, c_int, *mut *mut c_void) -> *mut c_void;
 type FnRelease = extern "C" fn(*mut c_void);
 
+const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: c_int = 1;
 const ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: c_int = 7;
 const ORT_DEVICE_ALLOCATOR: c_int = 0;
 const ORT_MEM_TYPE_DEFAULT: c_int = 0;
@@ -413,6 +414,158 @@ impl OrtSession {
             }
             let slice = std::slice::from_raw_parts(out_ptr as *const f32, batch);
             let res = slice.to_vec();
+            (self.api.release_value)(out_val);
+            Ok(res)
+        }
+    }
+
+    /// Run `byte_ids: [batch, seq_len] (i64)` -> `(logit [batch], family_logits [batch*num_families], peak_offset [batch])`.
+    pub fn run_logits_and_taxonomy(
+        &self,
+        data: &mut [i64],
+        batch: usize,
+        seq_len: usize,
+        num_families: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<i64>), String> {
+        if batch == 0 || seq_len == 0 || num_families == 0 || data.len() < batch * seq_len {
+            return Err("invalid tensor dimensions".to_string());
+        }
+        let shape = [batch as i64, seq_len as i64];
+        let mut in_val: *mut c_void = ptr::null_mut();
+        let in_names = [b"byte_ids\0".as_ptr() as *const c_char];
+        let out_names = [
+            b"logit\0".as_ptr() as *const c_char,
+            b"family_logits\0".as_ptr() as *const c_char,
+            b"peak_offset\0".as_ptr() as *const c_char,
+        ];
+
+        unsafe {
+            let st = (self.api.create_tensor)(
+                self.api.mem_info,
+                data.as_mut_ptr() as *mut c_void,
+                batch * seq_len * std::mem::size_of::<i64>(),
+                shape.as_ptr(),
+                2,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                &mut in_val,
+            );
+            if !st.is_null() {
+                let msg = CStr::from_ptr((self.api.get_error_message)(st)).to_string_lossy().into_owned();
+                (self.api.release_status)(st);
+                return Err(format!("CreateTensor failed: {msg}"));
+            }
+
+            let in_vals = [in_val as *const c_void];
+            let mut out_vals = [ptr::null_mut::<c_void>(); 3];
+            let st = (self.api.run)(
+                self.session,
+                ptr::null(),
+                in_names.as_ptr(),
+                in_vals.as_ptr(),
+                1,
+                out_names.as_ptr(),
+                3,
+                out_vals.as_mut_ptr(),
+            );
+            (self.api.release_value)(in_val);
+            if !st.is_null() {
+                let msg = CStr::from_ptr((self.api.get_error_message)(st)).to_string_lossy().into_owned();
+                (self.api.release_status)(st);
+                return Err(format!("OrtRun(taxonomy) failed: {msg}"));
+            }
+
+            let mut p0: *mut c_void = ptr::null_mut();
+            let mut p1: *mut c_void = ptr::null_mut();
+            let mut p2: *mut c_void = ptr::null_mut();
+            let s0 = (self.api.get_tensor_data)(out_vals[0], &mut p0);
+            let s1 = (self.api.get_tensor_data)(out_vals[1], &mut p1);
+            let s2 = (self.api.get_tensor_data)(out_vals[2], &mut p2);
+            let ok = s0.is_null() && s1.is_null() && s2.is_null() && !p0.is_null() && !p1.is_null() && !p2.is_null();
+            if !ok {
+                for st_p in [s0, s1, s2] {
+                    if !st_p.is_null() {
+                        (self.api.release_status)(st_p);
+                    }
+                }
+                for ov in out_vals {
+                    if !ov.is_null() {
+                        (self.api.release_value)(ov);
+                    }
+                }
+                return Err("GetTensorMutableData(taxonomy) failed".to_string());
+            }
+            let logits = std::slice::from_raw_parts(p0 as *const f32, batch).to_vec();
+            let fam_logits = std::slice::from_raw_parts(p1 as *const f32, batch * num_families).to_vec();
+            let peaks = std::slice::from_raw_parts(p2 as *const i64, batch).to_vec();
+            for ov in out_vals {
+                (self.api.release_value)(ov);
+            }
+            Ok((logits, fam_logits, peaks))
+        }
+    }
+
+    /// Run a 3D `f32` tensor `[d0, d1, d2]` -> `Vec<f32> [d0]` (e.g. `behavior_seq.onnx`).
+    pub fn run_f32_3d(
+        &self,
+        input_name: &CStr,
+        output_name: &CStr,
+        data: &mut [f32],
+        d0: usize,
+        d1: usize,
+        d2: usize,
+    ) -> Result<Vec<f32>, String> {
+        let total = d0 * d1 * d2;
+        if d0 == 0 || d1 == 0 || d2 == 0 || data.len() < total {
+            return Err("invalid 3D tensor dimensions".to_string());
+        }
+        let shape = [d0 as i64, d1 as i64, d2 as i64];
+        let mut in_val: *mut c_void = ptr::null_mut();
+        let in_names = [input_name.as_ptr()];
+        let out_names = [output_name.as_ptr()];
+        unsafe {
+            let st = (self.api.create_tensor)(
+                self.api.mem_info,
+                data.as_mut_ptr() as *mut c_void,
+                total * std::mem::size_of::<f32>(),
+                shape.as_ptr(),
+                3,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                &mut in_val,
+            );
+            if !st.is_null() {
+                let msg = CStr::from_ptr((self.api.get_error_message)(st)).to_string_lossy().into_owned();
+                (self.api.release_status)(st);
+                return Err(format!("CreateTensor(f32_3d) failed: {msg}"));
+            }
+            let in_vals = [in_val as *const c_void];
+            let mut out_vals = [ptr::null_mut::<c_void>()];
+            let st = (self.api.run)(
+                self.session,
+                ptr::null(),
+                in_names.as_ptr(),
+                in_vals.as_ptr(),
+                1,
+                out_names.as_ptr(),
+                1,
+                out_vals.as_mut_ptr(),
+            );
+            (self.api.release_value)(in_val);
+            if !st.is_null() {
+                let msg = CStr::from_ptr((self.api.get_error_message)(st)).to_string_lossy().into_owned();
+                (self.api.release_status)(st);
+                return Err(format!("OrtRun(f32_3d) failed: {msg}"));
+            }
+            let out_val = out_vals[0];
+            let mut out_ptr: *mut c_void = ptr::null_mut();
+            let st = (self.api.get_tensor_data)(out_val, &mut out_ptr);
+            if !st.is_null() || out_ptr.is_null() {
+                if !st.is_null() {
+                    (self.api.release_status)(st);
+                }
+                (self.api.release_value)(out_val);
+                return Err("GetTensorMutableData(f32_3d) failed".to_string());
+            }
+            let res = std::slice::from_raw_parts(out_ptr as *const f32, d0).to_vec();
             (self.api.release_value)(out_val);
             Ok(res)
         }

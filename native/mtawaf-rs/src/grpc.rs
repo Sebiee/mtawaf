@@ -683,6 +683,24 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
         vec!["x-risk-action", "x-tls-ja4"]
     }
 
+    fn block_response_for(&self, dec: &Decision, _event: Option<&RequestEvent>) -> (i32, &'static str) {
+        let block_code = self.cfg.load().block_status_code;
+        let has_code = |c: &str| dec.reasons.iter().any(|r| r.code.as_ref() == c);
+        if has_code("PROTOCOL_BODY_LIMIT_EXCEEDED") {
+            (413, "Payload Too Large")
+        } else if has_code("PROTOCOL_MALFORMED_BODY") {
+            (400, "Malformed Request Body")
+        } else if has_code("STATIC_DISALLOWED_METHOD") {
+            (405, "Method Not Allowed")
+        } else if has_code("STATIC_UNSUPPORTED_ENCODING") {
+            (415, "Unsupported Media Type")
+        } else if block_code == 406 {
+            (406, "Not Acceptable")
+        } else {
+            (block_code, "Forbidden by mtawaf")
+        }
+    }
+
     fn build_request_action(
         &self,
         dec: &Decision,
@@ -695,26 +713,14 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
             return (encode_empty_response(field_num), false);
         }
         let cfg = self.cfg.load();
-        let (block_code, inject_risk, redirect_url) = (
-            cfg.block_status_code,
+        let (inject_risk, redirect_url) = (
             cfg.inject_risk_headers,
             cfg.step_up_redirect_url.as_deref(),
         );
         let risk_s = format!("{:.3}", dec.risk_score);
         if dec.tier == DecisionTier::Block {
             self.blocked_total.fetch_add(1, Ordering::Relaxed);
-            let has_code = |c: &str| dec.reasons.iter().any(|r| r.code.as_ref() == c);
-            let (status_code, msg) = if has_code("PROTOCOL_BODY_LIMIT_EXCEEDED") {
-                (413, "Payload Too Large")
-            } else if has_code("STATIC_DISALLOWED_METHOD") {
-                (405, "Method Not Allowed")
-            } else if has_code("STATIC_UNSUPPORTED_ENCODING") {
-                (415, "Unsupported Media Type")
-            } else if block_code == 406 {
-                (406, "Not Acceptable")
-            } else {
-                (block_code, "Forbidden by mtawaf")
-            };
+            let (status_code, msg) = self.block_response_for(dec, event);
             return (
                 encode_immediate_response(
                     status_code,
@@ -903,6 +909,10 @@ fn handle_stream_msg(service: &ExtProcService, st: &mut StreamState, req: Proces
                 let pre_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let dec = service.pipeline.evaluate_request(&mut ev, Some(pre), pre_ms);
                 st.last_intended_tier = dec.intended_tier;
+                if !obs && dec.tier == DecisionTier::Block {
+                    let (blk_status, _) = service.block_response_for(&dec, Some(&ev));
+                    service.pipeline.observe_self_block(&mut ev, blk_status);
+                }
                 service.requests_total.fetch_add(1, Ordering::Relaxed);
                 service.emit_finding(&dec);
                 st.req_evaluated = true;
@@ -1003,6 +1013,10 @@ fn handle_stream_msg(service: &ExtProcService, st: &mut StreamState, req: Proces
                         let pre_ms = t0.elapsed().as_secs_f64() * 1000.0;
                         let dec = service.pipeline.evaluate_request(ev, Some(pre), pre_ms);
                         st.last_intended_tier = dec.intended_tier;
+                        if !obs && dec.tier == DecisionTier::Block {
+                            let (blk_status, _) = service.block_response_for(&dec, Some(ev));
+                            service.pipeline.observe_self_block(ev, blk_status);
+                        }
                         service.requests_total.fetch_add(1, Ordering::Relaxed);
                         service.emit_finding(&dec);
                         st.req_evaluated = true;

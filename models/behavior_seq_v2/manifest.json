@@ -1,0 +1,25 @@
+{
+  "schema_version": "mtawaf.behavior_seq.v2",
+  "arch": "SessionSequenceNetV2",
+  "seq_len": 16,
+  "feat_dim": 16,
+  "parameters": 60609,
+  "temperature": 0.75,
+  "default_model": "behavior_seq.onnx",
+  "alert_threshold": 0.65,
+  "block_threshold": 0.9,
+  "sha256": {
+    "behavior_seq.onnx": "3b73b902ac96b8903abc5c19f8830e93fb66919da7b95c0d0e494f03dc1e073a"
+  },
+  "metrics": {
+    "val_auc": 1.0,
+    "test_auc": 1.0,
+    "test_tpr_at_alert": 0.99977,
+    "test_fpr_at_alert": 7.2e-05,
+    "test_tpr_at_block": 0.99977,
+    "test_fpr_at_block": 0.0,
+    "ort_max_abs_diff": 1.4e-06,
+    "cpu_b1_p50_us": 261.3,
+    "cpu_b1_p99_us": 290.3
+  }
+}

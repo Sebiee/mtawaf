@@ -24,6 +24,7 @@ try:
     from mtawaf.training.corpus import (
         PayloadSample,
         build_split_corpus,
+        has_exploit_grammar,
         load_csic_2010_split,
         load_external_split,
         load_public_benign_lists,
@@ -33,6 +34,7 @@ except ImportError:
     from corpus import (  # type: ignore
         PayloadSample,
         build_split_corpus,
+        has_exploit_grammar,
         load_csic_2010_split,
         load_external_split,
         load_public_benign_lists,
@@ -42,6 +44,67 @@ except ImportError:
 
 # Benign categories that look like attacks to a naive model: they set the thresholds.
 _HARD_BENIGN_PREFIXES = ("util_", "public_user_agents", "csic_benign", "public_structured")
+
+ATTACK_FAMILIES: tuple[str, ...] = (
+    "benign",
+    "sqli",
+    "xss",
+    "cmdi",
+    "lfi",
+    "ssrf",
+    "xxe",
+    "ssti_jndi",
+    "deser_proto_nosqli",
+    "crlf_smuggling",
+)
+_FAMILY_TO_IDX: dict[str, int] = {name: i for i, name in enumerate(ATTACK_FAMILIES)}
+
+
+def _infer_attack_family(sample: PayloadSample) -> int:
+    """Deterministic 10-class OWASP family mapping for multi-head taxonomy supervision."""
+    if sample.label == 0:
+        return 0
+    cat = (sample.category or "").lower()
+    if any(k in cat for k in ("sqli", "sql_")):
+        return _FAMILY_TO_IDX["sqli"]
+    if "xss" in cat or "script" in cat or "html_event" in cat:
+        return _FAMILY_TO_IDX["xss"]
+    if any(k in cat for k in ("cmdi", "cmd_", "shell", "rce_arg", "bash")):
+        return _FAMILY_TO_IDX["cmdi"]
+    if any(k in cat for k in ("lfi", "rfi", "traversal", "path_")):
+        return _FAMILY_TO_IDX["lfi"]
+    if "ssrf" in cat or "metadata" in cat:
+        return _FAMILY_TO_IDX["ssrf"]
+    if "xxe" in cat or "xml_entity" in cat:
+        return _FAMILY_TO_IDX["xxe"]
+    if any(k in cat for k in ("ssti", "jndi", "log4", "template", "el_")):
+        return _FAMILY_TO_IDX["ssti_jndi"]
+    if any(k in cat for k in ("deser", "proto", "nosql", "ldap", "graphql")):
+        return _FAMILY_TO_IDX["deser_proto_nosqli"]
+    if any(k in cat for k in ("crlf", "smuggl", "header_inj", "split")):
+        return _FAMILY_TO_IDX["crlf_smuggling"]
+
+    tl = sample.text.lower()
+    if any(t in tl for t in ("<!entity", "<!doctype", "xsl:", "xi:include")):
+        return _FAMILY_TO_IDX["xxe"]
+    if any(t in tl for t in ("${jndi:", "{{", "#{", "<%=", "%{", "twig", "jinja")):
+        return _FAMILY_TO_IDX["ssti_jndi"]
+    if any(t in tl for t in ("%0d%0a", "%250d", "%250a", "transfer-encoding:", "set-cookie:")) or ("\r\n" in tl and ":" in tl and any(h in tl for h in ("location:", "set-cookie:", "content-length:", "transfer-encoding:"))):
+        return _FAMILY_TO_IDX["crlf_smuggling"]
+    if any(t in tl for t in ("__proto__", "constructor.prototype", "class.module.classloader", "$where", "$ne", "$gt", "$nin", "$not", "$function", "ro0ab", "aced0005", "objectdataprovider", "scriptenginemanager")):
+        return _FAMILY_TO_IDX["deser_proto_nosqli"]
+    if any(t in tl for t in ("169.254.169.254", "metadata.google.internal", "169.254.170.2", "gopher://", "dict://", "127.0.0.1:", "localhost:", "0x7f000001", "2130706433")):
+        return _FAMILY_TO_IDX["ssrf"]
+    if any(t in tl for t in ("<script", "<svg", "<img", "<iframe", "onerror=", "onload=", "onfocus=", "onpointer", "onbeforetoggle", "javascript:", "vbscript:", "alert(")):
+        return _FAMILY_TO_IDX["xss"]
+    if any(t in tl for t in ("union select", "union all select", "case when", "pg_sleep", "waitfor delay", "sleep(", "benchmark(", "extractvalue(", "updatexml(", "randomblob(", "select ", "information_schema", "' or ", "\" or ", "1=1")):
+        return _FAMILY_TO_IDX["sqli"]
+    has_traversal = any(t in tl for t in ("../", "..\\", "%2e%2e", "..;/"))
+    if not has_traversal and any(t in tl for t in (";", "|", "`", "$(", "{cat,", "/dev/tcp/", "/bin/sh", "/bin/bash", "cmd.exe", "powershell", "whoami", "uname -a", "curl ", "wget ", "nc -e")):
+        return _FAMILY_TO_IDX["cmdi"]
+    if has_traversal or any(t in tl for t in ("/etc/passwd", "/etc/shadow", "win.ini", "boot.ini", "httpd.conf", "nginx.conf", "php://", "web-inf/", ".env", ".git/config", "wp-config")):
+        return _FAMILY_TO_IDX["lfi"]
+    return _FAMILY_TO_IDX["sqli"]
 
 
 def _sha256(path: Path) -> str:
@@ -129,6 +192,8 @@ def train_and_export(
     verifier_epochs: int = 16,
     verifier_max_bytes: int = 1024,
     zone_stage1: bool = False,
+    taxonomy_heads: bool = False,
+    adversarial_mine: bool = False,
 ) -> dict:
     import onnxruntime as ort
     import torch
@@ -381,9 +446,10 @@ def train_and_export(
     class BytePayloadNetV4(nn.Module):
         """Fast pure-local Conv+BN+ReLU Byte-CNN (v4.4: 1B precision + [s16, s32(max,avg)] MIL)."""
 
-        def __init__(self, vocab_size: int = 257, emb_dim: int = 64, ctx_scale: float = 0.45, kernel_size: int = 5) -> None:
+        def __init__(self, vocab_size: int = 257, emb_dim: int = 64, ctx_scale: float = 0.45, kernel_size: int = 5, num_families: int = 0) -> None:
             super().__init__()
             self.ctx_scale = ctx_scale
+            self.num_families = num_families
             self.emb = nn.Embedding(vocab_size, emb_dim, padding_idx=0)
             self.stem3 = nn.Conv1d(emb_dim, 48, kernel_size=3, padding=1, bias=False)
             self.stem5 = nn.Conv1d(emb_dim, 48, kernel_size=5, padding=2, bias=False)
@@ -433,9 +499,16 @@ def train_and_export(
                 )
             else:
                 self.ctx_head = None
+            if num_families > 0:
+                self.family_head = nn.Sequential(
+                    nn.Dropout(0.15),
+                    nn.Linear(256, num_families),
+                )
+            else:
+                self.family_head = None
             self.register_buffer("temperature", torch.tensor(1.0, dtype=torch.float32))
 
-        def forward(self, byte_ids: torch.Tensor) -> torch.Tensor:
+        def _forward_core(self, byte_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             mask_f = (byte_ids != 0).float().unsqueeze(1)  # [B, 1, L]
             e = self.emb(byte_ids).transpose(1, 2)
             h = torch.cat([self.stem3(e), self.stem5(e), self.stem7(e)], dim=1)
@@ -459,7 +532,8 @@ def train_and_export(
             # Sharp 16B local MIL branch (stride 8B).
             span16_h = torch.nn.functional.max_pool1d(h, kernel_size=4, stride=2)
             span16_valid = torch.nn.functional.max_pool1d(m4, kernel_size=4, stride=2).squeeze(1)
-            s16_max = self.span16_head(span16_h).squeeze(1).masked_fill(span16_valid <= 0.0, -20.0).amax(dim=-1)
+            s16_logits = self.span16_head(span16_h).squeeze(1).masked_fill(span16_valid <= 0.0, -20.0)
+            s16_max = s16_logits.amax(dim=-1)
 
             # Local-neighborhood 32B [max, masked_avg] MIL branch + gentle 0.40 ctx bias.
             span32_max = torch.nn.functional.max_pool1d(h, kernel_size=8, stride=4)
@@ -476,7 +550,28 @@ def train_and_export(
                 g_max = torch.where(m4_sum > 0.0, g_max_raw, torch.zeros_like(g_max_raw))
                 g_mean = (h * m4).sum(dim=-1) / m4_sum.clamp(min=1.0)
                 raw_logit = raw_logit + self.ctx_scale * torch.tanh(self.ctx_head(torch.cat([g_max, g_mean], dim=-1)).squeeze(-1))
-            return raw_logit / self.temperature
+            return raw_logit / self.temperature, h, m4, s16_logits
+
+        def forward(self, byte_ids: torch.Tensor) -> torch.Tensor:
+            logit, _, _, _ = self._forward_core(byte_ids)
+            return logit
+
+        def forward_with_taxonomy(self, byte_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            logit, h, m4, s16_logits = self._forward_core(byte_ids)
+            m4_sum = m4.sum(dim=-1)
+            g_max_raw = h.masked_fill(m4 <= 0.0, -1e4).amax(dim=-1)
+            g_max = torch.where(m4_sum > 0.0, g_max_raw, torch.zeros_like(g_max_raw))
+            fam_logits = self.family_head(g_max)
+            peak_off = s16_logits.argmax(dim=-1) * 8
+            return logit, fam_logits, peak_off
+
+    class TaxonomyExportWrapper(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, byte_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return self.inner.forward_with_taxonomy(byte_ids)
 
     class BytePayloadNetV4Teacher(nn.Module):
         """High-capacity GPU-only teacher (~1.1M params) for 2-teacher ensemble distillation."""
@@ -628,9 +723,10 @@ def train_and_export(
     class BytePayloadVerifierV5(nn.Module):
         """High-capacity Stage 2 Verifier (~2.5M params, L<=1024): Conv stem + 2-layer Pre-LN Transformer at L/8."""
 
-        def __init__(self, vocab_size: int = 272, emb_dim: int = 96, max_tokens_l8: int = 160) -> None:
+        def __init__(self, vocab_size: int = 272, emb_dim: int = 96, max_tokens_l8: int = 160, num_families: int = 0) -> None:
             super().__init__()
             self.max_tokens_l8 = max_tokens_l8
+            self.num_families = num_families
             self.emb = nn.Embedding(vocab_size, emb_dim, padding_idx=0)
             self.stem3 = nn.Conv1d(emb_dim, 48, kernel_size=3, padding=1, bias=False)
             self.stem5 = nn.Conv1d(emb_dim, 48, kernel_size=5, padding=2, bias=False)
@@ -675,9 +771,16 @@ def train_and_export(
                 nn.Dropout(0.20),
                 nn.Linear(160, 1),
             )
+            if num_families > 0:
+                self.family_head = nn.Sequential(
+                    nn.Dropout(0.15),
+                    nn.Linear(256, num_families),
+                )
+            else:
+                self.family_head = None
             self.register_buffer("temperature", torch.tensor(1.0, dtype=torch.float32))
 
-        def forward(self, byte_ids: torch.Tensor) -> torch.Tensor:
+        def _forward_core(self, byte_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             mask_f = (byte_ids != 0).float().unsqueeze(1)
             e = self.emb(byte_ids).transpose(1, 2)
             h = torch.cat([self.stem3(e), self.stem5(e), self.stem7(e), self.stem9(e)], dim=1)
@@ -718,7 +821,16 @@ def train_and_export(
             global_logit = self.cls_head(torch.cat([g_max, g_mean], dim=-1)).squeeze(-1)
 
             raw_logit = local_max + 0.65 * global_logit
-            return raw_logit / self.temperature
+            return raw_logit / self.temperature, g_max
+
+        def forward(self, byte_ids: torch.Tensor) -> torch.Tensor:
+            logit, _ = self._forward_core(byte_ids)
+            return logit
+
+        def forward_with_taxonomy(self, byte_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+            logit, g_max = self._forward_core(byte_ids)
+            fam = self.family_head(g_max) if self.family_head is not None else None
+            return logit, fam
 
     try:
         from mtawaf.normalizer import (
@@ -764,20 +876,22 @@ def train_and_export(
     v4_vocab = ZONE_VOCAB_SIZE if use_zone_tokens else 257
     v5_vocab = ZONE_VOCAB_SIZE if use_verifier_zone_tokens else 257
 
-    # Strictly class-prior-neutral HTTP carrier distribution: identical for label=0 and label=1
-    # so P(y=1 | Z=z) == 0.50 (zero label shortcut; pure zone x wide-context interaction).
+    # Strictly class-prior-neutral HTTP carrier distribution across ALL 11 runtime zones (257..267):
+    # identical marginal distribution for label=0 and label=1 so P(y=1 | Z=z) == P(y=1) (zero label shortcut).
     _BALANCED_ZONE_POP: tuple[int, ...] = (
-        ZONE_TOKEN_GENERIC,
         ZONE_TOKEN_QUERY,
-        ZONE_TOKEN_FORM,
         ZONE_TOKEN_JSON_VAL,
+        ZONE_TOKEN_PATH,
+        ZONE_TOKEN_FORM,
+        ZONE_TOKEN_GENERIC,
         ZONE_TOKEN_BODY,
-        ZONE_TOKEN_XML,
         ZONE_TOKEN_HEADER,
         ZONE_TOKEN_COOKIE,
-        ZONE_TOKEN_PATH,
+        ZONE_TOKEN_XML,
+        ZONE_TOKEN_JSON_KEY,
+        ZONE_TOKEN_FILENAME,
     )
-    _BALANCED_ZONE_WEIGHTS: tuple[float, ...] = (0.25, 0.20, 0.20, 0.15, 0.08, 0.04, 0.04, 0.02, 0.02)
+    _BALANCED_ZONE_WEIGHTS: tuple[float, ...] = (0.18, 0.15, 0.14, 0.14, 0.10, 0.07, 0.06, 0.05, 0.05, 0.03, 0.03)
 
     def _assign_zone_id(_sample: PayloadSample, rng: _random.Random) -> int:
         return rng.choices(_BALANCED_ZONE_POP, weights=_BALANCED_ZONE_WEIGHTS, k=1)[0]
@@ -1068,8 +1182,14 @@ def train_and_export(
     amp_dtype = torch.bfloat16 if native_bf16 else torch.float16
     print(f"Training BytePayloadNet({arch}) on {device} (AMP={use_amp}, dtype={amp_dtype})...", flush=True)
 
+    use_taxonomy = bool(taxonomy_heads and arch == "v4")
     base_model: nn.Module = (
-        BytePayloadNetV4(vocab_size=v4_vocab, ctx_scale=(0.0 if cascade else 0.45), kernel_size=5).to(device)
+        BytePayloadNetV4(
+            vocab_size=v4_vocab,
+            ctx_scale=(0.0 if cascade else 0.45),
+            kernel_size=5,
+            num_families=(len(ATTACK_FAMILIES) if use_taxonomy else 0),
+        ).to(device)
         if arch == "v4"
         else BytePayloadNetV3().to(device)
         if arch == "v3"
@@ -1091,21 +1211,21 @@ def train_and_export(
     pw_cap = 1.0 if arch in {"v3", "v4"} else 2.0
     pos_weight = torch.tensor([min(pw_cap, max(0.5, n_neg / max(1.0, n_pos)))], device=device)
 
-    def _asymmetric_focal_bce(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    def _asymmetric_focal_bce_per_sample(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
         targets = targets.float()
-        if arch not in {"v2", "v3", "v4"}:
-            return torch.nn.functional.binary_cross_entropy_with_logits(logits, targets, pos_weight=pos_weight)
         bce = torch.nn.functional.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        if arch not in {"v2", "v3", "v4"}:
+            w0 = torch.where(targets > 0.5, pos_weight, 1.0)
+            return w0 * bce
         p = torch.sigmoid(logits)
         pt = targets * p + (1.0 - targets) * (1.0 - p)
-        if arch in {"v3", "v4"}:
-            # Penalize benign false positives more sharply for ultra-low FPR operating points.
-            gamma = torch.where(targets > 0.5, 1.0, 2.0)
-        else:
-            gamma = 1.0
+        gamma = torch.where(targets > 0.5, 1.0, 2.0) if arch in {"v3", "v4"} else 1.0
         w = torch.where(targets > 0.5, pos_weight, 1.0)
-        return (w * ((1.0 - pt).clamp(min=1e-4) ** gamma) * bce).mean()
+        return w * ((1.0 - pt).clamp(min=1e-4) ** gamma) * bce
+
+    def _asymmetric_focal_bce(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return _asymmetric_focal_bce_per_sample(logits, targets).mean()
 
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
     ema_state = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
@@ -1263,6 +1383,7 @@ def train_and_export(
             swa_last: int,
             z_tr_soft: torch.Tensor | None = None,
             allow_early_stop: bool = True,
+            fam_tr_gpu: torch.Tensor | None = None,
         ) -> tuple[float, float, str]:
             torch.manual_seed(run_seed)
             m_opt = torch.optim.AdamW(net.parameters(), lr=run_lr, weight_decay=3e-2)
@@ -1337,7 +1458,11 @@ def train_and_export(
                     y_smooth = yb * 0.998 + 0.001
                     m_opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                        logits = net(xb)
+                        if fam_tr_gpu is not None and getattr(net, "family_head", None) is not None:
+                            logits, fam_logits, _ = net.forward_with_taxonomy(xb)
+                        else:
+                            logits = net(xb)
+                            fam_logits = None
                         loss_hard = _asymmetric_focal_bce(logits, y_smooth)
                         if z_tr_soft is not None:
                             # Zero-floor binary KL divergence (T_kd=1.5) avoids the ~0.45 BCE entropy
@@ -1349,6 +1474,8 @@ def train_and_export(
                             loss = loss_hard + 0.25 * kl_kd
                         else:
                             loss = loss_hard
+                        if fam_logits is not None and fam_tr_gpu is not None:
+                            loss = loss + 0.15 * torch.nn.functional.cross_entropy(fam_logits.float(), fam_tr_gpu[b_sel])
                     m_scaler.scale(loss).backward()
                     m_scaler.unscale_(m_opt)
                     torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -1430,6 +1557,7 @@ def train_and_export(
             return m_best_score, m_best_auc, picked
 
         z_tr_ens: torch.Tensor | None = None
+        adv_meta: dict[str, object] | None = None
         if distill:
             t_bs = batch_size
             t_ctx = 0.0 if cascade else 0.50
@@ -1439,6 +1567,7 @@ def train_and_export(
             _, t1_auc, t1_pick = _train_v4_model(t1, "T1", teacher_epochs, lr, t_bs, seed, swa_last=4, allow_early_stop=False)
             z_tr_t1 = _score_model_logits(t1, x_tr_gpu, tr_buckets, bs=1024).half()
             z_va_t1 = _score_model_logits(t1, x_va_gpu, va_buckets, bs=1024)
+            t1_cpu = {k: v.detach().cpu() for k, v in t1.state_dict().items()} if adversarial_mine else None
             del t1
             torch.cuda.empty_cache()
 
@@ -1447,6 +1576,7 @@ def train_and_export(
             _, t2_auc, t2_pick = _train_v4_model(t2, "T2", teacher_epochs, lr, t_bs, seed + 95, swa_last=4, allow_early_stop=False)
             z_tr_t2 = _score_model_logits(t2, x_tr_gpu, tr_buckets, bs=1024).half()
             z_va_t2 = _score_model_logits(t2, x_va_gpu, va_buckets, bs=1024)
+            t2_cpu = {k: v.detach().cpu() for k, v in t2.state_dict().items()} if adversarial_mine else None
             del t2
             torch.cuda.empty_cache()
 
@@ -1455,6 +1585,7 @@ def train_and_export(
             _, t3_auc, t3_pick = _train_v4_model(t3, "T3", teacher_epochs, lr, t_bs, seed + 191, swa_last=4, allow_early_stop=False)
             z_tr_t3 = _score_model_logits(t3, x_tr_gpu, tr_buckets, bs=1024).half()
             z_va_t3 = _score_model_logits(t3, x_va_gpu, va_buckets, bs=1024)
+            t3_cpu = {k: v.detach().cpu() for k, v in t3.state_dict().items()} if adversarial_mine else None
             del t3
             torch.cuda.empty_cache()
 
@@ -1480,6 +1611,131 @@ def train_and_export(
                 "ensemble_r_at_0_02pct": round(ens_r02, 4),
             }
 
+            if adversarial_mine and t1_cpu is not None and t2_cpu is not None and t3_cpu is not None:
+                print("\n=== Closed-Loop GPU Adversarial Mutation & Hard-Benign Mining ===", flush=True)
+                t_adv0 = time.perf_counter()
+                rng_a = _random.Random(seed + 777)
+                oversample_cats = ("lfi", "traversal", "sqli", "crlf", "header", "nosql", "ldap", "proto", "cmdi", "xss")
+                atk_pool = [s for s in tr_s_orig if s.label == 1 and 4 <= len(s.text) <= 220]
+                atk_hot = [s for s in atk_pool if any(k in (s.category or "").lower() for k in oversample_cats)]
+                ben_pool_adv = [s.text for s in tr_s_orig if s.label == 0 and 12 <= len(s.text) <= 240]
+
+                def _mutate_attack(text: str, m_kind: int) -> str:
+                    if m_kind == 0:  # SQL/comment obfuscation
+                        return text.replace(" ", "/**/", rng_a.randint(1, 3))
+                    if m_kind == 1:  # mixed-case + whitespace
+                        out_c = [c.upper() if (c.isalpha() and rng_a.random() < 0.45) else c for c in text]
+                        return "".join(out_c).replace(" ", rng_a.choice(["\t", "  ", "+"]))
+                    if m_kind == 2:  # single URL encode
+                        return _up.quote(text, safe=":/?=&")
+                    if m_kind == 3:  # double URL encode
+                        return _up.quote(_up.quote(text, safe=""), safe="")
+                    if m_kind == 4:  # unicode/path dot evasion
+                        return text.replace("../", "..;/").replace("/", "%2f", 1) if "/" in text else _carrier_encode(text, rng_a)
+                    if m_kind == 5:  # JSON unicode escape
+                        return "".join(f"\\u{ord(ch):04x}" if ch in "<>'\"=;()&" else ch for ch in text)
+                    if m_kind == 6:  # CRLF / benign prefix embedding
+                        pad = rng_a.choice(ben_pool_adv)[:96] if ben_pool_adv else "search=ok"
+                        return f"{pad} {text}"
+                    if m_kind == 7:  # flattened JSON key / value wrapping
+                        if rng_a.random() < 0.5 and len(text) < 160:
+                            return f'{{"filter":"{text.replace(chr(34), chr(92)+chr(34))}"}}'
+                        return f"order=(CASE WHEN (1=1) THEN id ELSE price END) {text}"[:max_bytes]
+                    if m_kind == 8:  # JSON unicode-escaped operators
+                        return "".join(f"\\u{ord(ch):04x}" if ch in "$[]{}." and rng_a.random() < 0.7 else ch for ch in text)
+                    # HTML entity partial encode
+                    return "".join(f"&#x{ord(ch):x};" if ch in "<>'\"()=" and rng_a.random() < 0.6 else ch for ch in text)
+
+                cand_atks: list[PayloadSample] = []
+                n_base_atk = min(14_000, len(atk_pool))
+                for i in range(n_base_atk):
+                    src = rng_a.choice(atk_hot) if (atk_hot and i % 3 != 0) else rng_a.choice(atk_pool)
+                    for mk in range(10):
+                        mt = _mutate_attack(src.text, mk)
+                        if 4 <= len(mt) <= max_bytes:
+                            cand_atks.append(PayloadSample(text=mt, label=1, category=src.category))
+
+                cand_bens: list[PayloadSample] = []
+                if ben_pool_adv:
+                    for _ in range(65_000):
+                        a_txt = rng_a.choice(ben_pool_adv)
+                        b_txt = rng_a.choice(ben_pool_adv)
+                        sep = rng_a.choice([" ", "; ", " | ", " & ", ", ", "\n", " -- ", " / "])
+                        comb = f"{a_txt[:100]}{sep}{b_txt[:100]}"[:max_bytes]
+                        cand_bens.append(PayloadSample(text=comb, label=0, category="public_structured_hard"))
+
+                all_cands = cand_atks + cand_bens
+                x_cand, _ = encode_samples(all_cands, limit_bytes=max_bytes, with_zone=use_zone_tokens, zone_seed=seed + 888)
+                x_cand_gpu = x_cand.to(dtype=torch.int16, device=device)
+                c_lens = (x_cand_gpu != 0).sum(dim=1)
+                c_buckets: list[tuple[int, torch.Tensor]] = []
+                pe = -1
+                for edge in bucket_edges:
+                    cb = torch.nonzero((c_lens > pe) & (c_lens <= edge)).squeeze(1)
+                    if cb.numel() > 0:
+                        c_buckets.append((edge, cb))
+                    pe = edge
+
+                def _score_sd(sd: dict[str, torch.Tensor], ctx_s: float, ks: int) -> torch.Tensor:
+                    tn = BytePayloadNetV4(vocab_size=v4_vocab, ctx_scale=ctx_s, kernel_size=ks).to(device)
+                    tn.load_state_dict({k: v.to(device) for k, v in sd.items()})
+                    z = _score_model_logits(tn, x_cand_gpu, c_buckets, bs=2048).half()
+                    del tn
+                    return z
+
+                z_c1 = _score_sd(t1_cpu, t_ctx, 5)
+                z_c2 = _score_sd(t2_cpu, 0.0, 3)
+                z_c3 = _score_sd(t3_cpu, t_ctx, (5 if cascade else 3))
+                z_c_ens = ((z_c1.float() + z_c2.float() + z_c3.float()) / 3.0)
+                p_c_ens = torch.sigmoid(z_c_ens).cpu().numpy()
+                del z_c1, z_c2, z_c3, x_cand_gpu, t1_cpu, t2_cpu, t3_cpu
+                torch.cuda.empty_cache()
+
+                n_ca = len(cand_atks)
+                hard_atk_idx = [i for i in range(n_ca) if 0.03 <= p_c_ens[i] < 0.95]
+                hard_ben_idx = [n_ca + j for j in range(len(cand_bens)) if p_c_ens[n_ca + j] > 0.18]
+                rng_a.shuffle(hard_atk_idx)
+                rng_a.shuffle(hard_ben_idx)
+                hard_atk_idx = hard_atk_idx[:30_000]
+                hard_ben_idx = hard_ben_idx[:15_000]
+                kept_idx = hard_atk_idx + hard_ben_idx
+                if kept_idx:
+                    mined_samples = [all_cands[i] for i in kept_idx]
+                    mined_z = z_c_ens[kept_idx].half()
+                    mined_x, mined_y = encode_samples(mined_samples, limit_bytes=max_bytes, with_zone=use_zone_tokens, zone_seed=seed + 999)
+                    tr_s.extend(mined_samples)
+                    tr_s_orig.extend(mined_samples)
+                    x_tr = torch.cat([x_tr, mined_x], dim=0)
+                    y_tr = torch.cat([y_tr, mined_y], dim=0)
+                    z_tr_ens = torch.cat([z_tr_ens, mined_z], dim=0)
+                    x_tr_gpu = x_tr.to(dtype=torch.int16, device=device)
+                    y_tr_gpu = y_tr.to(device=device)
+                    tr_lens_gpu = (x_tr_gpu != 0).sum(dim=1)
+                    tr_buckets = []
+                    prev_e = -1
+                    for edge in bucket_edges:
+                        tb = torch.nonzero((tr_lens_gpu > prev_e) & (tr_lens_gpu <= edge)).squeeze(1)
+                        if tb.numel() > 0:
+                            tr_buckets.append((edge, tb))
+                        prev_e = edge
+                    benign_idx_gpu = torch.nonzero(y_tr_gpu < 0.5).squeeze(1)
+                    adv_meta = {
+                        "enabled": True,
+                        "cand_attacks": n_ca,
+                        "cand_benign": len(cand_bens),
+                        "kept_hard_attacks": len(hard_atk_idx),
+                        "kept_hard_benign": len(hard_ben_idx),
+                        "elapsed_sec": round(time.perf_counter() - t_adv0, 1),
+                    }
+                    print(f"[ADV-MINE] {adv_meta}", flush=True)
+
+        fam_tr_gpu: torch.Tensor | None = None
+        if use_taxonomy:
+            fam_ids = np.array([_infer_attack_family(s) for s in tr_s], dtype=np.int64)
+            fam_tr_gpu = torch.from_numpy(fam_ids).to(device=device)
+            counts = {ATTACK_FAMILIES[i]: int((fam_ids == i).sum()) for i in range(len(ATTACK_FAMILIES))}
+            print(f"[TAXONOMY] Train family distribution: {counts}", flush=True)
+
         _, _, stu_pick = _train_v4_model(
             base_model,
             "STU",
@@ -1490,14 +1746,19 @@ def train_and_export(
             swa_last=4,
             z_tr_soft=z_tr_ens,
             allow_early_stop=not distill,
+            fam_tr_gpu=fam_tr_gpu,
         )
         if distill_meta is not None:
             distill_meta["student_pick"] = stu_pick
-        del z_tr_ens
+        z_tr_ens_s2: torch.Tensor | None = z_tr_ens if (cascade and is_fast_v4) else None
+        fam_tr_s2: torch.Tensor | None = fam_tr_gpu if (cascade and is_fast_v4) else None
+        del z_tr_ens, fam_tr_gpu
         torch.cuda.empty_cache()
         base_model.eval().to(device)
         model = base_model
     else:
+        z_tr_ens_s2 = None
+        fam_tr_s2 = None
         for ep in range(1, epochs + 1):
             t_ep = time.perf_counter()
             if warmup_ep and ep <= warmup_ep:
@@ -1662,10 +1923,26 @@ def train_and_export(
         te_s1_p = te_p.copy()
         model.cpu()
 
-        ben_va_mask = y_va.numpy() == 0
-        _, gate_raw = _recall_at_fpr(y_va.numpy(), va_s1_p, 0.005)
-        stage1_gate_thr = float(max(0.25, min(0.70, gate_raw)))
-        va_esc_rate = float((va_s1_p[ben_va_mask] >= stage1_gate_thr).mean())
+        ben_va_dedup_idx: list[int] = []
+        _seen_va_ben: set[str] = set()
+        for _vi, _vs in enumerate(va_s):
+            if _vs.label != 0:
+                continue
+            if (_vs.category or "").startswith("util_"):
+                _core = _vs.text.split("=", 1)[1] if ("=" in _vs.text[:24] and _vs.text.split("=", 1)[0].isidentifier()) else _vs.text
+                _key = f"{_vs.category}::{_core}"
+                if _key in _seen_va_ben:
+                    continue
+                _seen_va_ben.add(_key)
+            ben_va_dedup_idx.append(_vi)
+        ben_va_s1 = va_s1_p[ben_va_dedup_idx] if ben_va_dedup_idx else va_s1_p[y_va.numpy() == 0]
+        if len(ben_va_s1) > 0:
+            _gk = min(len(ben_va_s1) - 1, max(0, int(np.floor(0.005 * len(ben_va_s1)))))
+            gate_raw = float(np.sort(ben_va_s1)[::-1][_gk])
+        else:
+            gate_raw = 0.35
+        stage1_gate_thr = float(max(0.18, min(0.25, gate_raw)))
+        va_esc_rate = float((ben_va_s1 >= stage1_gate_thr).mean()) if len(ben_va_s1) > 0 else 0.0
         print(
             f"\n=== Stage 2 Cascade Verifier (BytePayloadVerifierV5, max_bytes={verifier_max_bytes}, epochs={verifier_epochs}) ===",
             flush=True,
@@ -1720,9 +1997,14 @@ def train_and_export(
         xw_va_s1, _ = encode_samples(va_s, limit_bytes=verifier_max_bytes, with_zone=use_verifier_zone_tokens, zone_seed=seed + 402)
         xw_te_s1, _ = encode_samples(te_s, limit_bytes=verifier_max_bytes, with_zone=use_verifier_zone_tokens, zone_seed=seed + 403)
 
-        v_model = BytePayloadVerifierV5(vocab_size=v5_vocab, max_tokens_l8=(verifier_max_bytes // 8) + 32).to(device)
-        v_params = sum(p.numel() for p in v_model.parameters())
-        print(f"Stage 2 BytePayloadVerifierV5 params: {v_params:,}", flush=True)
+        v_num_fam = len(ATTACK_FAMILIES) if (use_taxonomy and fam_tr_s2 is not None) else 0
+        v_model = BytePayloadVerifierV5(
+            vocab_size=v5_vocab,
+            max_tokens_l8=(verifier_max_bytes // 8) + 32,
+            num_families=v_num_fam,
+        ).to(device)
+        v_params = sum(p.numel() for p in v_model.parameters() if p not in set(v_model.family_head.parameters() if v_model.family_head is not None else ()))
+        print(f"Stage 2 BytePayloadVerifierV5 params: {v_params:,} (taxonomy_aux={v_num_fam}, kd={z_tr_ens_s2 is not None})", flush=True)
 
         xw_tr_gpu = xw_tr.to(dtype=torch.int16, device=device)
         yw_tr_gpu = yw_tr.to(device=device)
@@ -1747,14 +2029,22 @@ def train_and_export(
         v_va_s1_bk = _make_buckets(xw_va_s1_gpu)
         v_te_s1_bk = _make_buckets(xw_te_s1_gpu)
 
-        # Upweight Stage 1 hard negatives (3x) and hard positives (2x) aligned with tr_s_orig.
-        # Map tr_s_orig length safely; if counts match tr_s1_p, apply per-sample weights directly.
+        # Balanced per-sample Stage 1 hard-example loss weights (no with-replacement 36.8% sample dropout),
+        # cooling down gently in the final 4 SWA epochs while retaining 1.5x Stage-1 FP veto emphasis.
         v_sample_w = torch.ones(len(xw_tr), dtype=torch.float32, device=device)
+        v_hard_neg_mask = torch.zeros(len(xw_tr), dtype=torch.bool, device=device)
         if len(tr_s1_p) == len(xw_tr):
             tr_p_t = torch.from_numpy(tr_s1_p).to(device=device)
-            v_sample_w = torch.where((yw_tr_gpu < 0.5) & (tr_p_t >= 0.08), torch.full_like(v_sample_w, 3.0), v_sample_w)
-            v_sample_w = torch.where((yw_tr_gpu > 0.5) & (tr_p_t <= 0.92), torch.full_like(v_sample_w, 2.0), v_sample_w)
-            print(f"Stage 2 hard-example weights: neg_3x={int((v_sample_w == 3.0).sum().item())}, pos_2x={int((v_sample_w == 2.0).sum().item())}", flush=True)
+            v_hard_neg_mask = (yw_tr_gpu < 0.5) & (tr_p_t >= 0.08)
+            v_sample_w = torch.where(v_hard_neg_mask, torch.full_like(v_sample_w, 3.0), v_sample_w)
+            v_sample_w = torch.where((yw_tr_gpu > 0.5) & (tr_p_t <= 0.92), torch.full_like(v_sample_w, 2.2), v_sample_w)
+            print(
+                f"Stage 2 hard-example weights: neg_3.0x={int(v_hard_neg_mask.sum().item())}, "
+                f"pos_2.2x={int(((yw_tr_gpu > 0.5) & (v_sample_w > 1.5)).sum().item())}",
+                flush=True,
+            )
+        v_soft_z = z_tr_ens_s2 if (z_tr_ens_s2 is not None and len(z_tr_ens_s2) == len(xw_tr)) else None
+        v_fam_y = fam_tr_s2 if (fam_tr_s2 is not None and len(fam_tr_s2) == len(xw_tr)) else None
 
         v_bs = 512
         v_lr = 1.2e-3
@@ -1765,6 +2055,8 @@ def train_and_export(
         v_best_score = -1.0
         v_best_auc = -1.0
         v_best_state: dict[str, torch.Tensor] | None = None
+        v_ema_decay = 0.996
+        v_ema: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in v_model.state_dict().items()}
         v_swa_start = max(1, verifier_epochs - 3)
         v_swa_state: dict[str, torch.Tensor] | None = None
         v_swa_n = 0
@@ -1781,39 +2073,75 @@ def train_and_export(
                             out_l[sel] = net(xb).float()
             return out_l.cpu()
 
+        v_weights_reset = False
         for ep_i in range(1, verifier_epochs + 1):
             t_ep = time.perf_counter()
             if ep_i <= v_warm:
                 for pg in v_opt.param_groups:
                     pg["lr"] = v_lr * (ep_i / max(1, v_warm))
+            if verifier_epochs >= 8 and ep_i >= verifier_epochs - 3 and not v_weights_reset:
+                v_sample_w.fill_(1.0)
+                if v_hard_neg_mask.any():
+                    v_sample_w = torch.where(v_hard_neg_mask, torch.full_like(v_sample_w, 1.5), v_sample_w)
+                v_weights_reset = True
+                print(f"  [S2] cooldown epoch {ep_i}: relaxed hard-example weights (neg=1.5x, pos=1.0x)", flush=True)
             v_model.train()
             tot_loss = 0.0
             batches: list[tuple[int, torch.Tensor]] = []
             for b_len, b_idx in v_tr_bk:
-                order = torch.multinomial(v_sample_w[b_idx], b_idx.numel(), replacement=True)
+                order = torch.randperm(b_idx.numel(), device=device)
                 shuf = b_idx[order]
                 for i in range(0, shuf.numel(), v_bs):
                     batches.append((b_len, shuf[i : i + v_bs]))
             b_perm = torch.randperm(len(batches), device=device).tolist()
-            for bi in b_perm:
+            for v_step, bi in enumerate(b_perm, start=1):
                 b_len, b_sel = batches[bi]
                 if b_sel.numel() < 2:
                     continue
                 xb = xw_tr_gpu[b_sel, :b_len].long()
                 yb = yw_tr_gpu[b_sel]
+                wb = v_sample_w[b_sel]
                 mask = (xb != 0) & (xb < 257) & (torch.rand(xb.shape, device=device) < 0.04)
+                if use_verifier_zone_tokens and xb.shape[1] > 0:
+                    mask[:, 0] = False
+                    vz_drop = torch.rand((xb.shape[0],), device=device) < 0.10
+                    if vz_drop.any():
+                        xb = xb.clone()
+                        xb[vz_drop, 0] = ZONE_TOKEN_GENERIC
                 xb = xb.masked_fill(mask, 1)
                 y_sm = yb * 0.998 + 0.001
                 v_opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = v_model(xb)
-                    loss = _asymmetric_focal_bce(logits, y_sm)
+                    if v_fam_y is not None and v_model.family_head is not None:
+                        logits, v_fam_logits = v_model.forward_with_taxonomy(xb)
+                    else:
+                        logits = v_model(xb)
+                        v_fam_logits = None
+                    per_focal = _asymmetric_focal_bce_per_sample(logits, y_sm)
+                    loss_hard_v = (per_focal * wb).sum() / wb.sum().clamp(min=1.0)
+                    if v_soft_z is not None:
+                        vp_t = torch.sigmoid(v_soft_z[b_sel].float() / 1.5).clamp(1e-5, 1.0 - 1e-5)
+                        vbce_kd = torch.nn.functional.binary_cross_entropy_with_logits(logits.float() / 1.5, vp_t)
+                        vent_t = -(vp_t * torch.log(vp_t) + (1.0 - vp_t) * torch.log(1.0 - vp_t)).mean()
+                        vkl_kd = (vbce_kd - vent_t).clamp(min=0.0)
+                        loss = loss_hard_v + 0.25 * vkl_kd
+                    else:
+                        loss = loss_hard_v
+                    if v_fam_logits is not None and v_fam_y is not None:
+                        loss = loss + 0.12 * torch.nn.functional.cross_entropy(v_fam_logits.float(), v_fam_y[b_sel])
                 v_scaler.scale(loss).backward()
                 v_scaler.unscale_(v_opt)
                 torch.nn.utils.clip_grad_norm_(v_model.parameters(), 1.0)
                 v_scaler.step(v_opt)
                 v_scaler.update()
                 tot_loss += float(loss.item()) * yb.numel()
+                if v_step % 4 == 0 or v_step == len(b_perm):
+                    with torch.no_grad():
+                        for k, v in v_model.state_dict().items():
+                            if v.dtype.is_floating_point:
+                                v_ema[k].mul_(v_ema_decay).add_(v.detach(), alpha=1.0 - v_ema_decay)
+                            else:
+                                v_ema[k].copy_(v)
             if ep_i > v_warm:
                 v_sched.step()
 
@@ -1830,21 +2158,34 @@ def train_and_export(
                             else:
                                 v_swa_state[k].copy_(v)
 
-            vp = torch.sigmoid(_score_v(v_model, xw_va_gpu, v_va_bk)).numpy()
             vy = yw_va.numpy()
-            v_auc = float(roc_auc_score(vy, vp))
-            v_r05, _ = _recall_at_fpr(vy, vp, 0.0005)
-            v_r02, _ = _recall_at_fpr(vy, vp, 0.0002)
-            v_comp = 0.45 * v_r05 + 0.45 * v_r02 + 0.50 * v_auc
+            vp_raw = torch.sigmoid(_score_v(v_model, xw_va_gpu, v_va_bk)).numpy()
+            va_raw_auc = float(roc_auc_score(vy, vp_raw))
+            vr05_raw, _ = _recall_at_fpr(vy, vp_raw, 0.0005)
+            vr02_raw, _ = _recall_at_fpr(vy, vp_raw, 0.0002)
+            vc_raw = 0.45 * vr05_raw + 0.45 * vr02_raw + 0.50 * va_raw_auc
+
+            v_cur_sd = {k: v.detach().clone() for k, v in v_model.state_dict().items()}
+            v_model.load_state_dict(v_ema)
+            vp_ema = torch.sigmoid(_score_v(v_model, xw_va_gpu, v_va_bk)).numpy()
+            v_model.load_state_dict(v_cur_sd)
+            va_ema_auc = float(roc_auc_score(vy, vp_ema))
+            vr05_ema, _ = _recall_at_fpr(vy, vp_ema, 0.0005)
+            vr02_ema, _ = _recall_at_fpr(vy, vp_ema, 0.0002)
+            vc_ema = 0.45 * vr05_ema + 0.45 * vr02_ema + 0.50 * va_ema_auc
+
+            use_v_ema = vc_ema >= vc_raw
+            v_comp, v_auc, v_r05, v_r02 = (vc_ema, va_ema_auc, vr05_ema, vr02_ema) if use_v_ema else (vc_raw, va_raw_auc, vr05_raw, vr02_raw)
             print(
                 f"[S2] ep {ep_i:02d}/{verifier_epochs} ({time.perf_counter()-t_ep:.1f}s) | loss={tot_loss/len(xw_tr):.4f} | "
-                f"auc={v_auc:.5f} | r@0.05={v_r05*100:.2f}% r@0.02={v_r02*100:.2f}%",
+                f"auc={v_auc:.5f} | r@0.05={v_r05*100:.2f}% r@0.02={v_r02*100:.2f}% ({'EMA' if use_v_ema else 'RAW'})",
                 flush=True,
             )
             if ep_i >= 3 and v_comp > v_best_score + 1e-4:
                 v_best_score = v_comp
                 v_best_auc = v_auc
-                v_best_state = {k: v.detach().cpu().clone() for k, v in v_model.state_dict().items()}
+                v_src = v_ema if use_v_ema else v_cur_sd
+                v_best_state = {k: v.detach().cpu().clone() for k, v in v_src.items()}
 
         v_pick = "BEST_EP"
         if v_swa_state is not None and v_swa_n >= 2:
@@ -1989,7 +2330,7 @@ def train_and_export(
             "verifier_cpu_b1_l1024_p50_ms": round(v1024_p50, 3),
             "verifier_cpu_b1_l1024_p99_ms": round(v1024_p99, 3),
         }
-        del v_model, xw_tr_gpu, xw_va_gpu, xw_va_s1_gpu, xw_te_s1_gpu
+        del v_model, xw_tr_gpu, xw_va_gpu, xw_va_s1_gpu, xw_te_s1_gpu, z_tr_ens_s2, fam_tr_s2
         torch.cuda.empty_cache()
 
     # For v3/v4 calibrate thresholds on ALL unseen validation benign samples so every benign family
@@ -2046,29 +2387,35 @@ def train_and_export(
     fp32_path = out_dir / "payload_encoder.onnx"
     is_dynamic_seq = arch == "v4"
     dummy = torch.ones((1, 128 if is_dynamic_seq else max_bytes), dtype=torch.long)
+    export_mod = TaxonomyExportWrapper(model).eval() if use_taxonomy else model.eval()
+    out_names = ["logit", "family_logits", "peak_offset"] if use_taxonomy else ["logit"]
     dyn_axes = (
-        {"byte_ids": {0: "batch", 1: "seq"}, "logit": {0: "batch"}}
+        (
+            {"byte_ids": {0: "batch", 1: "seq"}, "logit": {0: "batch"}, "family_logits": {0: "batch"}, "peak_offset": {0: "batch"}}
+            if use_taxonomy
+            else {"byte_ids": {0: "batch", 1: "seq"}, "logit": {0: "batch"}}
+        )
         if is_dynamic_seq
         else {"byte_ids": {0: "batch"}, "logit": {0: "batch"}}
     )
     try:
         torch.onnx.export(
-            model,
+            export_mod,
             dummy,
             str(fp32_path),
             input_names=["byte_ids"],
-            output_names=["logit"],
+            output_names=out_names,
             dynamic_axes=dyn_axes,
             opset_version=17,
             dynamo=False,
         )
     except TypeError:
         torch.onnx.export(
-            model,
+            export_mod,
             dummy,
             str(fp32_path),
             input_names=["byte_ids"],
-            output_names=["logit"],
+            output_names=out_names,
             dynamic_axes=dyn_axes,
             opset_version=17,
         )
@@ -2085,6 +2432,7 @@ def train_and_export(
         print(f"INT8 quantization skipped: {exc}")
 
     # Parity & CPU latency check (dual-length for dynamic-seq v4)
+    model.eval()
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     so.intra_op_num_threads = 2
@@ -2128,11 +2476,13 @@ def train_and_export(
         sha_map["payload_verifier.onnx"] = _sha256(verifier_path)
 
     report = {
-        "schema_version": "mtawaf.payload.v2" if cascade_meta else "mtawaf.payload.v1",
+        "schema_version": "mtawaf.payload.v3" if use_taxonomy else ("mtawaf.payload.v2" if cascade_meta else "mtawaf.payload.v1"),
         "arch": arch,
         "max_bytes": max_bytes,
         "zone_conditioned": use_zone_tokens,
         "verifier_zone_conditioned": use_verifier_zone_tokens if cascade_meta else False,
+        "has_taxonomy_heads": use_taxonomy,
+        "attack_families": list(ATTACK_FAMILIES) if use_taxonomy else None,
         "parameters": n_params,
         "temperature": round(float(calibrated_temp), 5),
         "dataset_sizes": {"train": len(tr_s), "val": len(va_s), "test": len(te_s)},
@@ -2168,6 +2518,7 @@ def train_and_export(
             "cpu_b1_p50_ms": round(p50_ms, 3),
             "cpu_b1_p99_ms": round(p99_ms, 3),
             "distill": distill_meta,
+            "adversarial_mining": adv_meta if is_fast_v4 else None,
             "cascade": cascade_meta,
         },
     }
@@ -2222,6 +2573,8 @@ if __name__ == "__main__":
     p.add_argument("--verifier-epochs", type=int, default=16)
     p.add_argument("--verifier-max-bytes", type=int, default=1024)
     p.add_argument("--zone-stage1", action="store_true", help="Enable zone-token conditioning in Stage 1 BytePayloadNetV4")
+    p.add_argument("--taxonomy-heads", action="store_true", help="Export 10-class attack_family + peak_offset heads (v14)")
+    p.add_argument("--adversarial-mine", action="store_true", help="Closed-loop GPU adversarial mutation & hard-benign mining (v14)")
     args = p.parse_args()
     train_and_export(
         Path(args.out_dir),
@@ -2254,4 +2607,6 @@ if __name__ == "__main__":
         verifier_epochs=args.verifier_epochs,
         verifier_max_bytes=args.verifier_max_bytes,
         zone_stage1=args.zone_stage1,
+        taxonomy_heads=args.taxonomy_heads,
+        adversarial_mine=args.adversarial_mine,
     )

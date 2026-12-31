@@ -464,38 +464,345 @@ def _simulate_app(app_idx: int, rng: random.Random) -> tuple[list[tuple[float, .
             resp_headers={"cache-control": "private"},
         )
 
+    # Archetype 10: GraphQL Relay/Cursor & nested node flow -> REST detail (own vs cross-user theft)
+    gql_host = f"gql-{app_idx}.sim.local"
+    gql_nodes: list[tuple[str, str, str]] = []
+    for i in range(min(4, n_users)):
+        nid = _tok(rng, rng.choice(("uuid", "prefixed", "hex")), 7000 + i, app_idx * 127)
+        cursor = hashlib.sha256(f"{app_idx}:cur:{i}".encode()).hexdigest()[:20]
+        gql_nodes.append((users[i], ips[i], nid))
+        t += 0.1
+        step(
+            RequestEvent(ts=t, client_ip=ips[i], method="POST", host=gql_host, path="/graphql", actor_id=users[i], status=200),
+            0,
+            "arch10_gql_emit",
+            resp_headers={"cache-control": "private, no-store"},
+            resp_body=json.dumps({"data": {"viewer": {"edges": [{"cursor": cursor, "node": {"id": nid, "kind": c_noun}}]}}}),
+        )
+        t += 0.1
+        step(
+            RequestEvent(ts=t, client_ip=ips[i], method="GET", host=gql_host, path=f"/api/nodes/{nid}", actor_id=users[i], status=200),
+            0,
+            "arch10_gql_own_node",
+            resp_headers={"cache-control": "private"},
+        )
+    if len(gql_nodes) >= 2:
+        _vu, _vip, vnid = gql_nodes[0]
+        au, aip, _ = gql_nodes[1]
+        t += 0.1
+        step(
+            RequestEvent(ts=t, client_ip=aip, method=rng.choice(("GET", "DELETE", "PATCH")), host=gql_host,
+                         path=f"/api/nodes/{vnid}", actor_id=au, status=200),
+            1,
+            "arch10_gql_cross_owner_bola",
+            resp_headers={"cache-control": "private"},
+        )
+
+    # Archetype 11: Batch / multi-ID query & sub-resource action
+    bat_host = f"batch-{app_idx}.sim.local"
+    bat_ids_a = [_tok(rng, id_kind, 7500 + j, app_idx * 131) for j in range(3)]
+    bat_ids_b = [_tok(rng, id_kind, 7600 + j, app_idx * 131) for j in range(2)]
+    t += 0.1
+    step(
+        RequestEvent(ts=t, client_ip=ips[0], method="GET", host=bat_host, path="/api/orders", actor_id=users[0], status=200),
+        0,
+        "arch11_batch_list_a",
+        resp_headers={"cache-control": "private"},
+        resp_body=json.dumps({"items": [{"id": x} for x in bat_ids_a]}),
+    )
+    t += 0.1
+    step(
+        RequestEvent(ts=t, client_ip=ips[0], method="GET", host=bat_host, path="/api/orders",
+                     query="&".join(f"id={x}" for x in bat_ids_a[:2]), actor_id=users[0], status=200),
+        0,
+        "arch11_batch_own_multi_id",
+        resp_headers={"cache-control": "private"},
+    )
+    t += 0.1
+    step(
+        RequestEvent(ts=t, client_ip=ips[0], method="POST", host=bat_host,
+                     path=f"/api/orders/{bat_ids_a[0]}/cancel", actor_id=users[0], status=200),
+        0,
+        "arch11_batch_own_action",
+        resp_headers={"cache-control": "private"},
+    )
+    t += 0.1
+    step(
+        RequestEvent(ts=t, client_ip=ips[1], method="GET", host=bat_host, path="/api/orders",
+                     query=f"id={bat_ids_b[0]}&id={bat_ids_a[0]}", actor_id=users[1], status=200),
+        1,
+        "arch11_batch_mixed_bola",
+        resp_headers={"cache-control": "private"},
+    )
+    t += 0.1
+    step(
+        RequestEvent(ts=t, client_ip=ips[1], method="POST", host=bat_host,
+                     path=f"/api/orders/{bat_ids_a[0]}/cancel", actor_id=users[1], status=200),
+        1,
+        "arch11_batch_action_bola",
+        resp_headers={"cache-control": "private"},
+    )
+
+    # Archetype 12 (Hard negative): Single-principal automated CI/SDK CRUD lifecycle with self-404s
+    ci_host = f"ci-{app_idx}.sim.local"
+    ci_ip = f"198.51.200.{1 + (app_idx % 200)}"
+    ci_id = f"ci{app_idx % 999:03d}{rng.randint(100000, 999999)}"
+    for st_code, meth in ((404, "GET"), (200, "PUT"), (200, "GET"), (200, "DELETE"), (404, "GET")):
+        t += 0.2
+        step(
+            RequestEvent(ts=t, client_ip=ci_ip, method=meth, host=ci_host,
+                         path=f"/depts/1/records/{ci_id}", actor_id=f"ci_bot_{app_idx}", status=st_code),
+            0,
+            "arch12_ci_crud_lifecycle_benign",
+        )
+
+    # Archetype 13: Low-and-slow cross-department horizontal BOLA
+    dep_host = f"depts-{app_idx}.sim.local"
+    dept_objs: list[tuple[str, str, str, str]] = []
+    for i in range(min(4, n_users)):
+        d_id = str(1 + i)
+        r_id = f"pt{rng.randint(100000, 999999)}"
+        dept_objs.append((users[i], ips[i], d_id, r_id))
+        t += 0.2
+        step(
+            RequestEvent(ts=t, client_ip=ips[i], method="POST", host=dep_host,
+                         path=f"/depts/{d_id}/records/{r_id}", actor_id=users[i], status=201),
+            0,
+            "arch13_dept_create",
+            resp_headers={"cache-control": "private, no-store"},
+        )
+        t += 0.2
+        step(
+            RequestEvent(ts=t, client_ip=ips[i], method="GET", host=dep_host,
+                         path=f"/depts/{d_id}/records/{r_id}", actor_id=users[i], status=200),
+            0,
+            "arch13_dept_own",
+            resp_headers={"cache-control": "private, no-store"},
+        )
+    for k in range(min(3, len(dept_objs) - 1)):
+        _vu, _vip, vd, vr = dept_objs[k]
+        au, aip, _, _ = dept_objs[-1]
+        if au != _vu:
+            t += 12.0  # low-and-slow
+            step(
+                RequestEvent(ts=t, client_ip=aip, method=rng.choice(("GET", "PUT")), host=dep_host,
+                             path=f"/depts/{vd}/records/{vr}", actor_id=au, status=200),
+                1,
+                "arch13_low_slow_cross_dept_bola",
+                resp_headers={"cache-control": "private, no-store"},
+            )
+
+    # Archetype 14: Collaborative multi-user team inside shared department saving child forms on shared records
+    # vs cross-department / external attacker trying to mutate those same records.
+    collab_host = f"collab-{app_idx}.sim.local"
+    shared_dept = str(200 + (app_idx % 50))
+    other_dept = str(500 + (app_idx % 50))
+    team_users = users[: min(3, n_users)]
+    shared_recs = [_tok(rng, rng.choice(("int", "prefixed", "hex")), 8100 + j, app_idx * 139) for j in range(3)]
+    # Team members establish membership in shared_dept and save child forms on shared records
+    for rec_id in shared_recs:
+        # First team member views/creates record and saves initial form
+        t += 0.2
+        step(
+            RequestEvent(ts=t, client_ip=ips[0], method="GET", host=collab_host,
+                         path=f"/app/units/{shared_dept}/records/{rec_id}", actor_id=team_users[0], status=200),
+            0,
+            "arch14_team_member0_view",
+            resp_body=json.dumps({"unit": int(shared_dept), "record": rec_id}),
+        )
+        t += 0.2
+        step(
+            RequestEvent(ts=t, client_ip=ips[0], method="POST", host=collab_host,
+                         path=f"/app/units/{shared_dept}/records/{rec_id}/forms", query="autosubmit=true",
+                         actor_id=team_users[0], status=201),
+            0,
+            "arch14_team_member0_form_post",
+        )
+    # Teammates 1 & 2 first touch their own record in shared_dept, then collaborate on shared_recs via sub-collection POST
+    for ti_idx, tu in enumerate(team_users[1:], start=1):
+        own_rec = _tok(rng, "hex", 8300 + ti_idx, app_idx * 139)
+        t += 0.2
+        step(
+            RequestEvent(ts=t, client_ip=ips[ti_idx], method="POST", host=collab_host,
+                         path=f"/app/units/{shared_dept}/records/{own_rec}/forms", query="autosubmit=true",
+                         actor_id=tu, status=201),
+            0,
+            "arch14_teammate_init_unit",
+        )
+        for rec_id in shared_recs[:2]:
+            t += 0.2
+            step(
+                RequestEvent(ts=t, client_ip=ips[ti_idx], method="POST", host=collab_host,
+                             path=f"/app/units/{shared_dept}/records/{rec_id}/forms", query="autosubmit=true",
+                             actor_id=tu, status=201),
+                0,
+                "arch14_teammate_collab_subpost_benign",
+            )
+    # Outsider from other_dept attempts terminal PUT/DELETE or unauthorized subpost on shared_recs[2] (still single-owner!)
+    outsider_u = users[-1]
+    outsider_ip = ips[-1]
+    if outsider_u not in team_users:
+        t += 0.2
+        step(
+            RequestEvent(ts=t, client_ip=outsider_ip, method="POST", host=collab_host,
+                         path=f"/app/units/{other_dept}/records/out999/forms", actor_id=outsider_u, status=201),
+            0,
+            "arch14_outsider_own_dept",
+        )
+        t += 0.2
+        step(
+            RequestEvent(ts=t, client_ip=outsider_ip, method=rng.choice(("PUT", "DELETE", "POST")), host=collab_host,
+                         path=f"/app/units/{shared_dept}/records/{shared_recs[2]}", actor_id=outsider_u, status=200),
+            1,
+            "arch14_outsider_cross_unit_bola",
+        )
+
     return x_rows, y_rows, tags
+
+
+def _simulate_chunk(args: tuple[int, int, int]) -> tuple[list[tuple[float, ...]], list[int]]:
+    start_idx, end_idx, base_seed = args
+    x_all: list[tuple[float, ...]] = []
+    y_all: list[int] = []
+    for idx in range(start_idx, end_idx):
+        xr, yr, _ = _simulate_app(idx, random.Random(base_seed + idx * 17))
+        x_all.extend(xr)
+        y_all.extend(yr)
+    return x_all, y_all
+
+
+def _distill_with_gpu_teachers(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    seed: int,
+) -> tuple[np.ndarray, float]:
+    """Train a 3-seed PyTorch MLP ensemble on CUDA and return (p_teacher_train, teacher_val_auc)."""
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader, TensorDataset
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    class BolaTeacherMLP(nn.Module):
+        def __init__(self, in_dim: int = 12) -> None:
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Linear(in_dim, 128),
+                nn.LayerNorm(128),
+                nn.SiLU(),
+                nn.Dropout(0.10),
+                nn.Linear(128, 128),
+                nn.LayerNorm(128),
+                nn.SiLU(),
+                nn.Dropout(0.10),
+                nn.Linear(128, 64),
+                nn.SiLU(),
+                nn.Linear(64, 1),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.net(x).squeeze(-1)
+
+    xt = torch.from_numpy(x_train.astype(np.float32))
+    yt = torch.from_numpy(y_train.astype(np.float32))
+    xv = torch.from_numpy(x_val.astype(np.float32)).to(device)
+    ds = TensorDataset(xt, yt)
+    loader = DataLoader(ds, batch_size=2048, shuffle=True)
+
+    p_tr_sum = np.zeros(len(y_train), dtype=np.float64)
+    p_va_sum = np.zeros(len(y_val), dtype=np.float64)
+    n_teachers = 3
+    for ti in range(n_teachers):
+        torch.manual_seed(seed + ti * 101)
+        model = BolaTeacherMLP(x_train.shape[1]).to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=18)
+        criterion = nn.BCEWithLogitsLoss()
+        for _ep in range(18):
+            model.train()
+            for bx, by in loader:
+                bx, by = bx.to(device), by.to(device)
+                opt.zero_grad(set_to_none=True)
+                loss = criterion(model(bx), by)
+                loss.backward()
+                opt.step()
+            sched.step()
+        model.eval()
+        with torch.no_grad():
+            va_p = torch.sigmoid(model(xv)).cpu().numpy().astype(np.float64)
+            tr_ps = []
+            for s in range(0, len(xt), 8192):
+                tr_ps.append(torch.sigmoid(model(xt[s : s + 8192].to(device))).cpu().numpy().astype(np.float64))
+            tr_p = np.concatenate(tr_ps)
+        p_tr_sum += tr_p
+        p_va_sum += va_p
+        print(f"  [BOLA teacher {ti+1}/{n_teachers}] val_auc={_roc_auc_numpy(y_val, va_p):.6f}", flush=True)
+
+    p_tr = p_tr_sum / n_teachers
+    p_va = p_va_sum / n_teachers
+    t_auc = _roc_auc_numpy(y_val, p_va)
+    print(f"  [BOLA ensemble] val_auc={t_auc:.6f}", flush=True)
+    return p_tr, t_auc
 
 
 def train_capability_gbdt(
     *,
     n_apps: int = 120,
     seed: int = 20261229,
-    out_path: str | Path = "src/mtawaf/engines/capability_gbdt_v1.json",
+    out_path: str | Path = "src/mtawaf/engines/capability_gbdt_v2.json",
+    use_gpu: bool = False,
+    workers: int = 1,
+    n_estimators: int = 140,
+    max_depth: int = 4,
+    schema_version: str = "mtawaf.capability_gbdt.v2",
 ) -> dict[str, Any]:
-    rng = random.Random(seed)
-    x_tr, y_tr = [], []
-    x_va, y_va = [], []
+    from concurrent.futures import ProcessPoolExecutor
+
+    x_tr: list[tuple[float, ...]] = []
+    y_tr: list[int] = []
+    x_va: list[tuple[float, ...]] = []
+    y_va: list[int] = []
     split_app = int(n_apps * 0.75)
 
-    for app_idx in range(n_apps):
-        xr, yr, _ = _simulate_app(app_idx, rng)
-        if app_idx < split_app:
-            x_tr.extend(xr)
-            y_tr.extend(yr)
-        else:
-            x_va.extend(xr)
-            y_va.extend(yr)
+    if workers > 1 and n_apps >= 100:
+        chunk_sz = max(25, (n_apps + workers - 1) // workers)
+        ranges = []
+        for s in range(0, n_apps, chunk_sz):
+            e = min(n_apps, s + chunk_sz)
+            if s < split_app < e:
+                ranges.append((s, split_app, seed))
+                ranges.append((split_app, e, seed))
+            else:
+                ranges.append((s, e, seed))
+        print(f"Simulating {n_apps} API topologies across {workers} workers ({len(ranges)} chunks)...", flush=True)
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for (s, e, _), (xr, yr) in zip(ranges, ex.map(_simulate_chunk, ranges)):
+                if e <= split_app:
+                    x_tr.extend(xr)
+                    y_tr.extend(yr)
+                else:
+                    x_va.extend(xr)
+                    y_va.extend(yr)
+    else:
+        for app_idx in range(n_apps):
+            xr, yr, _ = _simulate_app(app_idx, random.Random(seed + app_idx * 17))
+            if app_idx < split_app:
+                x_tr.extend(xr)
+                y_tr.extend(yr)
+            else:
+                x_va.extend(xr)
+                y_va.extend(yr)
 
     x_train = np.asarray(x_tr, dtype=np.float64)
     y_train = np.asarray(y_tr, dtype=np.float64)
     x_val = np.asarray(x_va, dtype=np.float64)
     y_val = np.asarray(y_va, dtype=np.float64)
 
-    # Also inject synthetic cold-start/borderline hard-negative & hard-positive corner cases
+    # Also inject synthetic cold-start/borderline hard-negative corner cases
     rng_np = np.random.default_rng(seed + 1)
-    # Hard negatives: shared slots with direct/unconfirmed owner signals
-    n_hn = 250
+    n_hn = max(250, n_apps // 2)
     hn = np.column_stack([
         rng_np.uniform(0.7, 1.0, n_hn),   # f0 principal_stability
         rng_np.choice([0.0, 1.0], n_hn, p=[0.4, 0.6]),  # f1 direct_excl
@@ -512,27 +819,33 @@ def train_capability_gbdt(
     ])
     x_train = np.vstack([x_train, hn])
     y_train = np.concatenate([y_train, np.zeros(n_hn, dtype=np.float64)])
+    print(f"Dataset ready: train={len(y_train)} (pos={int(y_train.sum())}), val={len(y_val)} (pos={int(y_val.sum())})", flush=True)
 
-    booster = PureNumpyBooster(n_estimators=85, learning_rate=0.12, max_depth=3, min_leaf=14, l2_reg=3.5)
-    booster.fit(x_train, y_train)
+    teacher_val_auc: float | None = None
+    y_fit = y_train
+    if use_gpu:
+        p_t, teacher_val_auc = _distill_with_gpu_teachers(x_train, y_train, x_val, y_val, seed)
+        y_fit = 0.70 * y_train + 0.30 * p_t
+
+    booster = PureNumpyBooster(n_estimators=n_estimators, learning_rate=0.09, max_depth=max_depth, min_leaf=20, l2_reg=4.0)
+    booster.fit(x_train, y_fit)
 
     p_val = booster.predict_proba(x_val)
     auc = _roc_auc_numpy(y_val, p_val)
     rec_05 = _recall_at_fpr_numpy(y_val, p_val, 0.005)
     rec_01 = _recall_at_fpr_numpy(y_val, p_val, 0.001)
 
-    # Calibrate threshold centered in the safe margin (prefer FPR==0, default midpoint around 0.50)
+    # Calibrate threshold centered in safe margin (target FPR <= 0.002)
     best_thr = 0.50
     best_score = -1.0
     pos_mask = y_val >= 0.5
     neg_mask = ~pos_mask
-    for thr in np.linspace(0.35, 0.80, 46):
+    for thr in np.linspace(0.30, 0.85, 56):
         preds = p_val >= thr
         fpr = float(preds[neg_mask].mean()) if neg_mask.any() else 0.0
         tpr = float(preds[pos_mask].mean()) if pos_mask.any() else 0.0
-        if fpr <= 0.005:
-            # Tiny preference for threshold near 0.50 on exact ties for maximum margin
-            score = tpr - 20.0 * fpr - 0.01 * abs(float(thr) - 0.50)
+        if fpr <= 0.002:
+            score = tpr - 25.0 * fpr - 0.01 * abs(float(thr) - 0.50)
             if score > best_score:
                 best_score = score
                 best_thr = float(thr)
@@ -541,7 +854,6 @@ def train_capability_gbdt(
     val_fpr = float(preds_final[neg_mask].mean()) if neg_mask.any() else 0.0
     val_tpr = float(preds_final[pos_mask].mean()) if pos_mask.any() else 0.0
 
-    # Feature split frequencies
     feat_counts = {name: 0 for name in BOLA_FEATURE_NAMES}
     for tree in booster.trees:
         for j, _t, _l, _r in tree:
@@ -551,12 +863,13 @@ def train_capability_gbdt(
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     booster.save(out_p)
-    # Attach metadata cleanly into JSON
     meta = json.loads(out_p.read_text(encoding="utf-8"))
-    meta["schema_version"] = "mtawaf.capability_gbdt.v1"
+    meta["schema_version"] = schema_version
     meta["feature_names"] = list(BOLA_FEATURE_NAMES)
+    meta["n_apps"] = int(n_apps)
     meta["recommended_threshold"] = round(best_thr, 4)
     meta["val_auc"] = round(auc, 6)
+    meta["teacher_val_auc"] = round(teacher_val_auc, 6) if teacher_val_auc is not None else None
     meta["val_tpr"] = round(val_tpr, 6)
     meta["val_fpr"] = round(val_fpr, 6)
     meta["n_train_rows"] = int(len(y_train))
@@ -568,10 +881,12 @@ def train_capability_gbdt(
 
     return {
         "out_path": str(out_p),
+        "n_apps": int(n_apps),
         "n_train": int(len(y_train)),
         "n_val": int(len(y_val)),
         "n_train_pos": int(y_train.sum()),
         "n_val_pos": int(y_val.sum()),
+        "teacher_val_auc": teacher_val_auc,
         "val_auc": auc,
         "val_tpr": val_tpr,
         "val_fpr": val_fpr,
@@ -583,5 +898,27 @@ def train_capability_gbdt(
 
 
 if __name__ == "__main__":
-    rep = train_capability_gbdt(out_path=Path(__file__).resolve().parent.parent / "engines" / "capability_gbdt_v1.json")
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n-apps", type=int, default=5000)
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--n-estimators", type=int, default=140)
+    ap.add_argument("--max-depth", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=20261230)
+    ap.add_argument(
+        "--out-path",
+        default=str(Path(__file__).resolve().parent.parent / "engines" / "capability_gbdt_v2.json"),
+    )
+    args = ap.parse_args()
+    rep = train_capability_gbdt(
+        n_apps=args.n_apps,
+        seed=args.seed,
+        out_path=args.out_path,
+        use_gpu=args.gpu,
+        workers=args.workers,
+        n_estimators=args.n_estimators,
+        max_depth=args.max_depth,
+    )
     print(json.dumps(rep, indent=2))

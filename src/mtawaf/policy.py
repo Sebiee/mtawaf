@@ -80,6 +80,7 @@ class ExceptionRule:
     client_kinds: tuple[str, ...] = ()
     actors: tuple[str, ...] = ()
     reason_codes: tuple[str, ...] = ()
+    attack_families: tuple[str, ...] = ()
     action: str = "suppress_reasons"  # "suppress_reasons" | "downgrade_to_watch" | "allow"
     expires_ts: float | None = None
     expires_raw: str = ""
@@ -95,6 +96,7 @@ class ExceptionRule:
         client_kinds = tuple(str(k).lower() for k in raw.get("client_kinds", []) if k)
         actors = tuple(str(a).lower() for a in raw.get("actors", []) if a)
         reason_codes = tuple(str(rc) for rc in raw.get("reason_codes", []) if rc)
+        attack_families = tuple(str(af).strip().lower() for af in raw.get("attack_families", []) if af)
         action = str(raw.get("action", "suppress_reasons")).lower()
         if action not in VALID_EXCEPTION_ACTIONS:
             if strict:
@@ -111,6 +113,7 @@ class ExceptionRule:
             client_kinds=client_kinds,
             actors=actors,
             reason_codes=reason_codes,
+            attack_families=attack_families,
             action=action,
             expires_ts=expires_ts,
             expires_raw=expires_raw,
@@ -134,6 +137,8 @@ class ExceptionRule:
             out["actors"] = list(self.actors)
         if self.reason_codes:
             out["reason_codes"] = list(self.reason_codes)
+        if self.attack_families:
+            out["attack_families"] = list(self.attack_families)
         out["action"] = self.action
         if self.expires_raw:
             out["expires"] = self.expires_raw
@@ -858,6 +863,7 @@ def _eval_tier_tree(
     ueba_score: float,
     payload_score: float,
     is_compound_ueba: bool,
+    is_corroborated_recon_ueba: bool = False,
     protocol_score: float,
     soft_protocol_score: float,
     capability_score: float,
@@ -909,6 +915,9 @@ def _eval_tier_tree(
     elif burst_score >= cfg.throttle_score_threshold and burst_score >= exploit_max:
         intended = DecisionTier.THROTTLE
         rule, driver, value, thr = "burst_ge_throttle", "burst_abuse", burst_score, cfg.throttle_score_threshold
+    elif is_corroborated_recon_ueba and ueba_score >= exploit_max:
+        intended = DecisionTier.THROTTLE
+        rule, driver, value, thr = "ueba_recon_ge_throttle", "ueba", ueba_score, cfg.throttle_score_threshold
     elif exploit_max >= cfg.throttle_score_threshold:
         intended = DecisionTier.BLOCK
         rule, driver, value, thr = "exploit_ge_throttle", top(exploit_scores), exploit_max, cfg.throttle_score_threshold
@@ -963,6 +972,12 @@ def combine_decision(
     for internal or regular clients if one applied.
     """
     is_compound_ueba = any(r.code in {"ACCOUNT_TAKEOVER_COMPOUND", "WORKFLOW_EXFIL_COMPOUND"} for r in reasons)
+    is_corroborated_recon_ueba = any(
+        r.code == "AGENTIC_RECON_SEQUENCE_ML"
+        and r.score >= cfg.throttle_score_threshold
+        and bool((r.evidence or {}).get("corroborated_recon"))
+        for r in reasons
+    )
 
     if not cfg.capabilities:
         intended, rule, driver, value, thr, cap, before_cap, risk_score, scores = _eval_tier_tree(
@@ -972,6 +987,7 @@ def combine_decision(
             ueba_score=ueba_score,
             payload_score=payload_score,
             is_compound_ueba=is_compound_ueba,
+            is_corroborated_recon_ueba=is_corroborated_recon_ueba,
             protocol_score=max(protocol_score, waf_body_score),
             soft_protocol_score=soft_protocol_score,
             capability_score=capability_score,
@@ -1021,6 +1037,7 @@ def combine_decision(
             ueba_score=int_args[1],
             payload_score=int_args[2],
             is_compound_ueba=is_compound_ueba and cfg.capabilities.get("ueba", "enforce") != "off",
+            is_corroborated_recon_ueba=is_corroborated_recon_ueba and cfg.capabilities.get("ueba", "enforce") != "off",
             protocol_score=int_args[3],
             soft_protocol_score=int_args[4],
             capability_score=int_args[5],
@@ -1040,6 +1057,7 @@ def combine_decision(
                 ueba_score=enf_args[1],
                 payload_score=enf_args[2],
                 is_compound_ueba=is_compound_ueba and cfg.capabilities.get("ueba", "enforce") == "enforce",
+                is_corroborated_recon_ueba=is_corroborated_recon_ueba and cfg.capabilities.get("ueba", "enforce") == "enforce",
                 protocol_score=enf_args[3],
                 soft_protocol_score=enf_args[4],
                 capability_score=enf_args[5],
@@ -1055,6 +1073,7 @@ def combine_decision(
                     ueba_score=su_args[1],
                     payload_score=su_args[2],
                     is_compound_ueba=is_compound_ueba and cfg.capabilities.get("ueba", "enforce") in {"enforce", "step_up"},
+                    is_corroborated_recon_ueba=is_corroborated_recon_ueba and cfg.capabilities.get("ueba", "enforce") in {"enforce", "step_up"},
                     protocol_score=su_args[3],
                     soft_protocol_score=su_args[4],
                     capability_score=su_args[5],
@@ -1135,7 +1154,17 @@ def apply_exceptions(
     for rule in cfg.exceptions:
         if not rule.matches(event, prev_route=prev_route, now_ts=event.ts):
             continue
-        if rule.reason_codes and not any(r.code in rule.reason_codes for r in cur_reasons):
+
+        def _r_match(r: Reason, _rule: ExceptionRule = rule) -> bool:
+            if _rule.reason_codes and r.code not in _rule.reason_codes:
+                return False
+            if _rule.attack_families:
+                fam = str((r.evidence or {}).get("attack_family") or "").strip().lower()
+                if not fam or fam not in _rule.attack_families:
+                    return False
+            return True
+
+        if (rule.reason_codes or rule.attack_families) and not any(_r_match(r) for r in cur_reasons):
             continue
 
         matched_names.append(rule.name)
@@ -1146,7 +1175,7 @@ def apply_exceptions(
             exc_entry: dict[str, Any] = {
                 "name": rule.name,
                 "action": rule.action,
-                "suppressed": sorted({r.code for r in cur_reasons if not rule.reason_codes or r.code in rule.reason_codes}),
+                "suppressed": sorted({r.code for r in cur_reasons if _r_match(r)}),
             }
             if rule.rationale:
                 exc_entry["rationale"] = rule.rationale
@@ -1159,9 +1188,9 @@ def apply_exceptions(
             enforced = _resolve_enforced(cfg, intended)
             continue
 
-        # action == "suppress_reasons": strip only matching reason codes and recompute from remaining signals
-        if rule.reason_codes:
-            cur_reasons = [r for r in cur_reasons if r.code not in rule.reason_codes]
+        # action == "suppress_reasons": strip only matching reason codes/families and recompute from remaining signals
+        if rule.reason_codes or rule.attack_families:
+            cur_reasons = [r for r in cur_reasons if not _r_match(r)]
         else:
             cur_reasons = []
 

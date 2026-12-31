@@ -4,7 +4,9 @@ venv/
 __pycache__/
 *.py[cod]
 data/
-models/
+models/*
+!models/behavior_seq_v2/
+!models/request_graph_v2/
 findings*.jsonl
 notebooks/
 tests/

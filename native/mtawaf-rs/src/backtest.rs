@@ -311,6 +311,39 @@ impl TrafficPredicate {
             || self.ip_prefix.is_some()
     }
 
+    pub fn targets_public_get_entrypoint(&self) -> bool {
+        if self.header_name.is_some() {
+            return false;
+        }
+        if let Some(ref m) = self.method {
+            if !m.eq_ignore_ascii_case("GET") && !m.eq_ignore_ascii_case("HEAD") {
+                return false;
+            }
+        }
+        if self.route_template.is_none() && self.path_prefix.as_deref() == Some("/") {
+            return true;
+        }
+        if let Some(ref rt) = self.route_template {
+            let rl = rt.to_ascii_lowercase();
+            if matches!(
+                rl.as_str(),
+                "/" | "/index.html" | "/index.htm" | "/favicon" | "/favicon.ico" | "/robots.txt" | "/sitemap.xml"
+            ) {
+                return true;
+            }
+            if (rl.starts_with("/docs/") || rl.starts_with("/doc/") || rl.starts_with("/manual/"))
+                && (rl.ends_with(".html")
+                    || rl.ends_with(".htm")
+                    || rl.ends_with(".md")
+                    || rl.ends_with(".pdf")
+                    || rl.ends_with(".txt"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn key(&self) -> String {
         let mut parts = Vec::new();
         if let Some(ref v) = self.host {
@@ -360,12 +393,19 @@ impl TrafficPredicate {
         let ja4 = if r.tls_ja4.is_empty() { None } else { Some(r.tls_ja4.clone()) };
         let asn = r.asn;
         let ua = if r.ua_family.is_empty() { None } else { Some(r.ua_family.clone()) };
-        let pfx = if r.path_prefix.is_empty() { None } else { Some(r.path_prefix.clone()) };
+        let pfx = if r.path_prefix.is_empty() || r.path_prefix == "/" {
+            None
+        } else {
+            Some(r.path_prefix.clone())
+        };
         let method = if r.method.is_empty() { None } else { Some(r.method.clone()) };
         let route = if r.route_template.is_empty() { None } else { Some(r.route_template.clone()) };
 
         let mut cands = Vec::new();
         let mut push_if_new = |seen: &mut HashSet<String>, cand: TrafficPredicate| {
+            if cand.targets_public_get_entrypoint() {
+                return;
+            }
             let ck = cand.key();
             if seen.insert(ck) {
                 cands.push(cand);
@@ -943,7 +983,7 @@ impl HistoricalBacktestGate {
         if !candidate.has_attacker_anchor() {
             let mut found = false;
             for variant in candidate.narrowed_variants(ref_summary) {
-                if !variant.has_attacker_anchor() {
+                if !variant.has_attacker_anchor() || variant.targets_public_get_entrypoint() {
                     continue;
                 }
                 let rep = self.score_predicate(&variant, &samples, desired_action, true);
@@ -958,17 +998,23 @@ impl HistoricalBacktestGate {
                 best.recommended_action = "alert_only".to_string();
                 best.reason = "unanchored route/path cohort capped at alert_only".to_string();
             }
-        } else if best.benign_matches > 0 {
+        } else if best.benign_matches > 0 || best.predicate.targets_public_get_entrypoint() {
+            let mut found_safe = false;
             for variant in candidate.narrowed_variants(ref_summary) {
-                if !variant.has_attacker_anchor() {
+                if !variant.has_attacker_anchor() || variant.targets_public_get_entrypoint() {
                     continue;
                 }
                 let rep = self.score_predicate(&variant, &samples, desired_action, true);
                 if rep.benign_matches == 0 {
                     best = rep;
                     self.narrowed_total.fetch_add(1, Ordering::Relaxed);
+                    found_safe = true;
                     break;
                 }
+            }
+            if !found_safe && best.predicate.targets_public_get_entrypoint() {
+                best.recommended_action = "alert_only".to_string();
+                best.reason = "public landing/doc GET entrypoint protected from auto-mitigation".to_string();
             }
         }
 

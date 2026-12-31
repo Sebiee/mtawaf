@@ -23,6 +23,32 @@ def _shannon_entropy(text: str) -> float:
 
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_IDOR_ORDINAL_RE = re.compile(r"^([A-Za-z0-9]{1,12}[-_])?(\d{1,16})$")
+
+
+def _idor_seq_density(ids: Iterable[str], max_step: int = 5) -> float:
+    by_pfx: dict[str, list[int]] = {}
+    total = 0
+    for oid in ids:
+        total += 1
+        m = _IDOR_ORDINAL_RE.match(oid)
+        if m:
+            pfx = (m.group(1) or "").upper()
+            by_pfx.setdefault(pfx, []).append(int(m.group(2)))
+    if total <= 1:
+        return 0.0
+    seq_steps = 0
+    for vals in by_pfx.values():
+        vals.sort()
+        for i in range(1, len(vals)):
+            d = vals[i] - vals[i - 1]
+            if 0 < d <= max_step:
+                seq_steps += 1
+    return seq_steps / float(total - 1)
+
+
+def _is_crash_5xx(status: int, attack_score: int) -> bool:
+    return status == 500 or (status == 502 and attack_score > 0)
 
 
 def _is_opaque_high_entropy_id(res_id: str) -> bool:
@@ -227,7 +253,7 @@ class _ActorWindow:
         _, status, _, _, attack_score, is_login = item[:6]
         if 400 <= status < 500:
             self.n_4xx -= 1
-        elif 500 <= status < 600:
+        elif _is_crash_5xx(status, attack_score):
             self.n_5xx -= 1
         if attack_score > 0:
             self.n_attack -= 1
@@ -257,7 +283,7 @@ class _ActorWindow:
         evs.append((ts, status, route, res_id, attack_score, is_login, method.upper(), host.lower()))
         if 400 <= status < 500:
             self.n_4xx += 1
-        elif 500 <= status < 600:
+        elif _is_crash_5xx(status, attack_score):
             self.n_5xx += 1
         if attack_score > 0:
             self.n_attack += 1
@@ -471,33 +497,42 @@ class BurstAbuseTracker:
                             )
                         )
                 elif len(ids_on_route) >= eff_thr:
-                    if err_40x >= 0.15 or write_ratio < 0.50 or len(ids_on_route) >= max(eff_thr * 3, 45):
-                        sc = min(0.82, 0.70 + 0.01 * (len(ids_on_route) - eff_thr))
-                        max_score = max(max_score, sc)
-                        reasons.append(
-                            Reason(
-                                engine="burst_abuse",
-                                code="IDOR_ENUMERATION",
-                                score=sc,
-                                detail=f"Enumerated {len(ids_on_route)} distinct IDs on {route} within {int(self.long_win)}s (thr={eff_thr})",
-                                evidence=idor_ev("ids", eff_thr),
+                    err_authz = sum(1 for e in route_evs if e[1] in (401, 403))
+                    seq_density = _idor_seq_density(ids_on_route)
+                    sparse_clean_partner = (
+                        err_40x < 0.10
+                        and err_authz == 0
+                        and w.n_attack == 0
+                        and seq_density < 0.40
+                    )
+                    if not sparse_clean_partner:
+                        if err_40x >= 0.15 or write_ratio < 0.50 or len(ids_on_route) >= max(eff_thr * 3, 45):
+                            sc = min(0.82, 0.70 + 0.01 * (len(ids_on_route) - eff_thr))
+                            max_score = max(max_score, sc)
+                            reasons.append(
+                                Reason(
+                                    engine="burst_abuse",
+                                    code="IDOR_ENUMERATION",
+                                    score=sc,
+                                    detail=f"Enumerated {len(ids_on_route)} distinct IDs on {route} within {int(self.long_win)}s (thr={eff_thr})",
+                                    evidence=idor_ev("ids", eff_thr),
+                                )
                             )
-                        )
-                    else:
-                        sc = 0.56
-                        max_score = max(max_score, sc)
-                        reasons.append(
-                            Reason(
-                                engine="burst_abuse",
-                                code="IDOR_SEQUENTIAL_WRITE_BURST",
-                                score=sc,
-                                detail=(
-                                    f"Cold-start client wrote {len(ids_on_route)} sequential/low-entropy IDs "
-                                    f"on {route} within {int(self.long_win)}s with low error rate ({err_40x:.0%}, thr={eff_thr})"
-                                ),
-                                evidence=idor_ev("sequential_writes", eff_thr),
+                        else:
+                            sc = 0.56
+                            max_score = max(max_score, sc)
+                            reasons.append(
+                                Reason(
+                                    engine="burst_abuse",
+                                    code="IDOR_SEQUENTIAL_WRITE_BURST",
+                                    score=sc,
+                                    detail=(
+                                        f"Cold-start client wrote {len(ids_on_route)} sequential/low-entropy IDs "
+                                        f"on {route} within {int(self.long_win)}s with low error rate ({err_40x:.0%}, thr={eff_thr})"
+                                    ),
+                                    evidence=idor_ev("sequential_writes", eff_thr),
+                                )
                             )
-                        )
 
         # 3. Credential stuffing (O(1) single IP + distributed same-JA4)
         if is_login:
@@ -579,7 +614,7 @@ class BurstAbuseTracker:
                 if e[0] < cutoff_short:
                     break
                 n_short += 1
-                if 500 <= e[1] < 600:
+                if _is_crash_5xx(e[1], e[4]):
                     n_5xx_short += 1
             if n_5xx_short >= self.crash_5xx_thr and (n_5xx_short / float(max(1, n_short))) >= self.crash_5xx_ratio:
                 sc = min(0.84, 0.72 + 0.03 * (n_5xx_short - self.crash_5xx_thr))
@@ -593,7 +628,7 @@ class BurstAbuseTracker:
                         evidence={"n_5xx": n_5xx_short, "n_requests": n_short, "threshold": self.crash_5xx_thr,
                                   "ratio_threshold": self.crash_5xx_ratio, "window_s": self.short_win,
                                   "host_5xx_rate": round(float(host_5xx_rate), 3),
-                                  "events": window_events(w, ts, lambda e: 500 <= e[1] < 600, since=cutoff_short)},
+                                  "events": window_events(w, ts, lambda e: _is_crash_5xx(e[1], e[4]), since=cutoff_short)},
                     )
                 )
 

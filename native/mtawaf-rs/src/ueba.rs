@@ -1,17 +1,57 @@
 use crate::geo::haversine_km;
 use crate::normalizer::{is_static_asset, normalize_route};
+use crate::onnx::OrtSession;
 use crate::schema::{round_n, Reason, RequestEvent};
 use crate::sqlite::{DbOp, StateDb};
 use ahash::{AHashMap, AHashSet, RandomState};
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
+use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
+use std::ffi::CStr;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 const NUM_ACTOR_SHARDS: usize = 64;
 const MAX_HOST_MODELS: usize = 2048;
+const SEQ_LEN: usize = 16;
+const DEFAULT_SEQ_FEAT_DIM: usize = 14;
+static RECON_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|/)(?:admin|actuator|debug|internal|swagger|openapi|api-docs|graphql|graphiql|console|server-status|server-info|phpinfo|metrics|config|backup|dump|export|\.well-known/(?:security|openid)|v1/admin|manage)(?:/|$|\.)")
+        .unwrap()
+});
+static SESSION_LIFECYCLE_ROUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|/)(?:timeout|logout|signout|logged[-_]?out|session[-_]?expired)(?:/|$|\.)")
+        .unwrap()
+});
+static PASSIVE_DOC_DOWNLOAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\.(?:pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|rtf|mp4|webm|mp3|wav|avi|mov|msi|dmg|pkg|deb|rpm|apk|ipa)$")
+        .unwrap()
+});
+static BULK_DUMP_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|/)(?:export|dump|backup|admin|users/all|database|db)(?:/|$|-|_|\.)")
+        .unwrap()
+});
+
+#[inline]
+fn is_passive_document_download(method: &str, path: &str, route_low: &str) -> bool {
+    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    let clean_p = path
+        .split_once('?')
+        .map(|(a, _)| a)
+        .unwrap_or(path)
+        .split_once(';')
+        .map(|(a, _)| a)
+        .unwrap_or(path);
+    if !PASSIVE_DOC_DOWNLOAD_RE.is_match(clean_p) {
+        return false;
+    }
+    !BULK_DUMP_PATH_RE.is_match(route_low)
+}
 
 #[inline]
 fn shard_idx(key: &str) -> usize {
@@ -42,7 +82,7 @@ pub struct ActorProfile {
     pub bytes_log_mean: f64,
     pub bytes_log_m2: f64,
     pub bytes_max: u64,
-    pub session_events: VecDeque<(f64, String, String, i32, f64)>,
+    pub session_events: VecDeque<(f64, String, String, i32, f64, usize, usize, bool, bool)>,
 }
 
 impl ActorProfile {
@@ -330,6 +370,19 @@ impl HostModel {
         }
         let max_b = self.route_bytes_max.get(route).copied().unwrap_or(0);
         (bytes_sent as f64) <= (max_b as f64) * 2.0
+    }
+
+    #[inline]
+    pub fn method_route_count(&self, method: &str, route: &str) -> u64 {
+        self.method_route_counts
+            .iter()
+            .find_map(|((m, r), v)| if m == method && r == route { Some(*v) } else { None })
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn is_established_route(&self, method: &str, route: &str) -> bool {
+        self.method_route_count(method, route) >= 10
     }
 
     #[inline]
@@ -829,6 +882,10 @@ pub struct UebaEngine {
     pub novel_session_min_routes: usize,
     pub novel_session_mean_surprisal_bits: f64,
     pub sensitive_patterns: Vec<String>,
+    pub seq_sess: Option<OrtSession>,
+    pub seq_feat_dim: usize,
+    pub seq_alert_thr: f64,
+    pub seq_block_thr: f64,
 }
 
 const DEFAULT_SENSITIVE: &[&str] = &[
@@ -869,10 +926,49 @@ impl UebaEngine {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_SENSITIVE.iter().map(|s| s.to_string()).collect());
 
+        let mut seq_sess: Option<OrtSession> = None;
+        let mut seq_feat_dim = DEFAULT_SEQ_FEAT_DIM;
+        let mut seq_alert_thr = 0.85_f64;
+        let mut seq_block_thr = 0.96_f64;
+        if let Some(seq_path) = map
+            .and_then(|m| m.get(serde_yaml::Value::String("sequence_model_path".into())))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = Path::new(seq_path);
+            let onnx_p = if p.is_dir() {
+                let man_p = p.join("manifest.json");
+                let mut model_name = "behavior_seq.onnx".to_string();
+                if let Ok(raw) = std::fs::read_to_string(&man_p) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(fd) = v.get("feat_dim").and_then(Value::as_u64) {
+                            seq_feat_dim = (fd as usize).max(14);
+                        }
+                        let raw_alert = v.get("alert_threshold").and_then(Value::as_f64).unwrap_or(0.85);
+                        let raw_block = v.get("block_threshold").and_then(Value::as_f64).unwrap_or(0.96);
+                        seq_alert_thr = raw_alert.clamp(0.55, 0.999);
+                        seq_block_thr = raw_block.max(0.85).max(seq_alert_thr + 0.10).min(0.9995);
+                        if let Some(dm) = v.get("default_model").and_then(Value::as_str) {
+                            model_name = dm.to_string();
+                        }
+                    }
+                }
+                p.join(model_name)
+            } else {
+                p.to_path_buf()
+            };
+            if onnx_p.is_file() {
+                if let Ok(s) = OrtSession::load(&onnx_p, 1, None) {
+                    seq_sess = Some(s);
+                }
+            }
+        }
+
         Self {
             store,
             max_kmh: f64_opt("impossible_travel_kmh", 900.0),
-            min_km: f64_opt("impossible_travel_min_km", 300.0),
+            min_km: f64_opt("impossible_travel_min_km", 650.0),
             max_dt_sec: f64_opt("impossible_travel_max_dt_sec", 43200.0),
             min_actor_events: u64_opt("min_actor_events_for_workflow", 25),
             surprisal_thr: f64_opt("workflow_surprisal_threshold", 5.0),
@@ -887,10 +983,167 @@ impl UebaEngine {
             novel_session_min_routes: u64_opt("novel_session_min_routes", 4) as usize,
             novel_session_mean_surprisal_bits: f64_opt("novel_session_mean_surprisal_bits", 8.0),
             sensitive_patterns: sens,
+            seq_sess,
+            seq_feat_dim,
+            seq_alert_thr,
+            seq_block_thr,
         }
     }
 
+    pub fn record_blocked_probe(&self, event: &RequestEvent, status: i32) {
+        if is_static_asset(&event.method, &event.path, &event.query)
+            || event.client_kind != crate::schema::ClientKind::Other
+        {
+            return;
+        }
+        let route = if !event.route_template.is_empty() {
+            event.route_template.clone()
+        } else {
+            normalize_route(&event.path).0
+        };
+        let ek = event.entity_key();
+        let hm_arc = self.store.get_host_model(&event.host);
+        let r_surp = {
+            let hm = hm_arc.read();
+            if hm.is_warm(
+                self.min_host_events_for_novelty,
+                self.min_host_clients_for_novelty,
+                self.min_host_span_sec_for_novelty,
+            ) {
+                hm.route_surprisal(&event.method, &route)
+            } else {
+                7.0
+            }
+        };
+        let cutoff_ses = event.ts - self.novel_session_window_sec;
+        let p_depth = event.path.split('/').filter(|s| !s.is_empty()).count();
+        let q_arity = if event.query.is_empty() {
+            0
+        } else {
+            event.query.split('&').filter(|s| !s.is_empty()).count()
+        };
+        self.store.with_actor_mut(&ek, true, |prof| {
+            while prof.session_events.front().map_or(false, |e| e.0 < cutoff_ses) {
+                prof.session_events.pop_front();
+            }
+            if prof.session_events.len() >= 16 {
+                prof.session_events.pop_front();
+            }
+            prof.session_events.push_back((
+                event.ts,
+                event.method.clone(),
+                route,
+                status,
+                r_surp,
+                p_depth,
+                q_arity,
+                true,
+                true,
+            ));
+        });
+    }
+
+    fn score_session_sequence(
+        &self,
+        win_events: &[(f64, String, String, i32, f64, usize, usize, bool, bool)],
+        n_distinct: usize,
+        n_errors: usize,
+        n_rare_routes: usize,
+        is_dc: bool,
+        host_warm: bool,
+    ) -> Option<(f64, bool)> {
+        let sess = self.seq_sess.as_ref()?;
+        let is_v2 = self.seq_feat_dim >= 16;
+        let min_len = if is_v2 { 4 } else { 5 };
+        let min_dist = if is_v2 { 3 } else { 4 };
+        if win_events.len() < min_len || n_distinct < min_dist {
+            return None;
+        }
+        let n_recon_hints = win_events.iter().filter(|e| e.7).count();
+        let n_blocked = win_events.iter().filter(|e| e.8).count();
+        let n_2xx = win_events.iter().filter(|e| (200..300).contains(&e.3)).count();
+        if win_events.len() >= 8
+            && (n_2xx as f64 / win_events.len() as f64) > 0.80
+            && n_blocked == 0
+            && n_recon_hints == 0
+        {
+            return None;
+        }
+        if is_v2 {
+            if host_warm {
+                if !(n_errors + n_blocked >= 1 || n_recon_hints >= 2 || (n_rare_routes >= 3 && is_dc)) {
+                    return None;
+                }
+            } else if !(n_blocked >= 1 || (n_errors >= 2 && n_recon_hints >= 1) || n_errors >= 3) {
+                return None;
+            }
+        } else if !(n_errors >= 1 || n_recon_hints >= 2 || (n_rare_routes >= 3 && is_dc)) {
+            return None;
+        }
+        let tail = if win_events.len() > SEQ_LEN {
+            &win_events[win_events.len() - SEQ_LEN..]
+        } else {
+            win_events
+        };
+        let feat_dim = self.seq_feat_dim;
+        let mut arr = vec![0.0_f32; SEQ_LEN * feat_dim];
+        let log_dt_denom = 601.0_f64.ln();
+        let start = SEQ_LEN - tail.len();
+        let mut seen: AHashSet<(&str, &str)> = AHashSet::new();
+        let mut prev_ts = 0.0_f64;
+        let mut prev_pfx = "";
+        for (i, (t_ev, m_ev, rt_ev, st_ev, sp_ev, depth_ev, q_arity_ev, hint_ev, blk_ev)) in tail.iter().enumerate() {
+            let pos = (start + i) * feat_dim;
+            let dt = if i == 0 { 0.0 } else { (*t_ev - prev_ts).max(0.0) };
+            prev_ts = *t_ev;
+            let is_w = matches!(m_ev.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+            let novel = seen.insert((m_ev.as_str(), rt_ev.as_str()));
+            let trimmed = rt_ev.trim_matches('/');
+            let pfx = if trimmed.is_empty() { "" } else { trimmed.split('/').next().unwrap_or("") };
+            let pfx_sw = i > 0 && pfx != prev_pfx;
+            prev_pfx = pfx;
+            arr[pos] = 1.0;
+            arr[pos + 1] = ((1.0 + dt.min(600.0)).ln() / log_dt_denom) as f32;
+            arr[pos + 2] = if is_w { 0.0 } else { 1.0 };
+            arr[pos + 3] = if is_w { 1.0 } else { 0.0 };
+            arr[pos + 4] = if (200..300).contains(st_ev) { 1.0 } else { 0.0 };
+            arr[pos + 5] = if (300..400).contains(st_ev) { 1.0 } else { 0.0 };
+            arr[pos + 6] = if matches!(*st_ev, 401 | 403) { 1.0 } else { 0.0 };
+            arr[pos + 7] = if matches!(*st_ev, 404 | 405) { 1.0 } else { 0.0 };
+            arr[pos + 8] = if (500..600).contains(st_ev) { 1.0 } else { 0.0 };
+            arr[pos + 9] = (sp_ev.clamp(0.0, 14.0) / 14.0) as f32;
+            arr[pos + 10] = if novel { 1.0 } else { 0.0 };
+            arr[pos + 11] = if pfx_sw { 1.0 } else { 0.0 };
+            arr[pos + 12] = ((*depth_ev).min(8) as f32) / 8.0;
+            arr[pos + 13] = ((if *hint_ev { 0.65_f32 } else { 0.0 }) + ((*q_arity_ev).min(8) as f32) * 0.05).min(1.0);
+            if feat_dim >= 16 {
+                arr[pos + 14] = if *blk_ev { 1.0 } else { 0.0 };
+                arr[pos + 15] = if host_warm { 1.0 } else { 0.0 };
+            }
+        }
+        let in_name = CStr::from_bytes_with_nul(b"seq_features\0").unwrap();
+        let out_name = CStr::from_bytes_with_nul(b"logit\0").unwrap();
+        let logits = sess.run_f32_3d(in_name, out_name, &mut arr, 1, SEQ_LEN, feat_dim).ok()?;
+        let logit = logits.first().copied()? as f64;
+        let prob = 1.0 / (1.0 + (-(logit.clamp(-25.0, 25.0))).exp());
+        let corroborated = prob >= self.seq_block_thr
+            && ((n_blocked >= 1 && (n_errors + n_blocked >= 2 || n_recon_hints >= 2))
+                || (n_errors >= 2 && n_recon_hints >= 1)
+                || n_errors >= 3);
+        Some((prob, corroborated))
+    }
+
     pub fn score_and_update(&self, event: &RequestEvent, persist: bool, is_baseline: bool) -> (f64, Vec<Reason>) {
+        self.score_and_update_with_block(event, persist, is_baseline, false)
+    }
+
+    pub fn score_and_update_with_block(
+        &self,
+        event: &RequestEvent,
+        persist: bool,
+        is_baseline: bool,
+        was_blocked_hint: bool,
+    ) -> (f64, Vec<Reason>) {
         if is_static_asset(&event.method, &event.path, &event.query) {
             return (0.0, Vec::new());
         }
@@ -915,9 +1168,10 @@ impl UebaEngine {
             let new_ja4 = !event.tls_ja4.is_empty() && !prof.seen_ja4s.is_empty() && !prof.seen_ja4s.contains(&event.tls_ja4);
             let has_identity = event.actor_id.as_deref().map_or(false, |s| !s.is_empty())
                 || event.session_id.as_deref().map_or(false, |s| !s.is_empty());
+            let is_lifecycle_route = SESSION_LIFECYCLE_ROUTE_RE.is_match(&route_low);
 
             // 1. Impossible Travel + JA4/ASN fusion
-            if has_identity {
+            if has_identity && !is_lifecycle_route {
                 if let (Some(geo), Some(plat), Some(plon)) = (event.geo.as_ref(), prof.last_lat, prof.last_lon) {
                     if let (Some(glat), Some(glon)) = (geo.lat, geo.lon) {
                         if prof.last_ts > 0.0 {
@@ -946,11 +1200,18 @@ impl UebaEngine {
                                     ev.insert("vpn_or_dc".into(), Value::from(geo.is_vpn_or_dc));
                                     ev.insert("entity".into(), Value::from(ek.clone()));
 
+                                    let same_country = !prof.last_country.is_empty()
+                                        && !geo.country.is_empty()
+                                        && prof.last_country.eq_ignore_ascii_case(&geo.country);
                                     if new_ja4 {
-                                        travel_score = (0.72_f64
-                                            + if is_sensitive { 0.08 } else { 0.0 }
-                                            + if geo.is_vpn_or_dc { 0.05 } else { 0.0 })
-                                            .min(0.84);
+                                        travel_score = if same_country && dist_km < 1500.0 && !is_sensitive {
+                                            0.42
+                                        } else {
+                                            (0.72_f64
+                                                + if is_sensitive { 0.08 } else { 0.0 }
+                                                + if geo.is_vpn_or_dc { 0.05 } else { 0.0 })
+                                                .min(0.84)
+                                        };
                                         reasons.push(Reason::with_evidence(
                                             "ueba",
                                             "IMPOSSIBLE_TRAVEL_NEW_DEVICE",
@@ -1077,6 +1338,7 @@ impl UebaEngine {
                 && event.bytes_sent >= self.exfil_min_bytes as i64
                 && event.status < 400
                 && event.status != 101
+                && !is_passive_document_download(&event.method, &event.path, &route_low)
                 && !hm_read.is_normal_route_size(&route, event.bytes_sent.max(0) as u64)
             {
                 let log_b = (event.bytes_sent as f64 + 1.0).log2();
@@ -1118,22 +1380,41 @@ impl UebaEngine {
             }
 
             // 3b. Learned Host-Rarity / Cold-Start Session Surprisal
+            let host_warm = hm_read.is_warm(
+                self.min_host_events_for_novelty,
+                self.min_host_clients_for_novelty,
+                self.min_host_span_sec_for_novelty,
+            );
             if !is_baseline
                 && event.client_kind == crate::schema::ClientKind::Other
-                && hm_read.is_warm(
-                    self.min_host_events_for_novelty,
-                    self.min_host_clients_for_novelty,
-                    self.min_host_span_sec_for_novelty,
-                )
+                && (host_warm || (self.seq_sess.is_some() && self.seq_feat_dim >= 16))
             {
-                let r_surp = hm_read.route_surprisal(&event.method, &route);
+                let r_surp = if host_warm {
+                    hm_read.route_surprisal(&event.method, &route)
+                } else {
+                    7.0
+                };
                 let cutoff_ses = event.ts - self.novel_session_window_sec;
                 while prof.session_events.front().map_or(false, |e| e.0 < cutoff_ses) {
                     prof.session_events.pop_front();
                 }
-                let cur_entry = (event.ts, event.method.clone(), route.clone(), event.status, r_surp);
-                let mut temp_win: Vec<(f64, String, String, i32, f64)>;
-                let win_slice: &[(f64, String, String, i32, f64)] = if persist {
+                let cur_entry = (
+                    event.ts,
+                    event.method.clone(),
+                    route.clone(),
+                    event.status,
+                    r_surp,
+                    event.path.split('/').filter(|s| !s.is_empty()).count(),
+                    if event.query.is_empty() {
+                        0
+                    } else {
+                        event.query.split('&').filter(|s| !s.is_empty()).count()
+                    },
+                    is_sensitive || was_blocked_hint || RECON_HINT_RE.is_match(&event.path),
+                    was_blocked_hint,
+                );
+                let mut temp_win: Vec<(f64, String, String, i32, f64, usize, usize, bool, bool)>;
+                let win_slice: &[(f64, String, String, i32, f64, usize, usize, bool, bool)] = if persist {
                     if prof.session_events.len() >= 16 {
                         prof.session_events.pop_front();
                     }
@@ -1148,29 +1429,79 @@ impl UebaEngine {
 
                 let mut distinct_endpoints: AHashMap<(&str, &str), f64> = AHashMap::new();
                 let mut n_errors = 0usize;
-                for (_, m_ev, rt_ev, st_ev, sp_ev) in win_slice {
+                let mut n_blocked = 0usize;
+                let mut n_2xx = 0usize;
+                for (_, m_ev, rt_ev, st_ev, sp_ev, _, _, _, blk_ev) in win_slice {
                     let entry = distinct_endpoints.entry((m_ev.as_str(), rt_ev.as_str())).or_insert(*sp_ev);
                     if *sp_ev > *entry {
                         *entry = *sp_ev;
                     }
-                    if matches!(*st_ev, 401 | 403 | 404 | 422) {
+                    if (200..300).contains(st_ev) {
+                        n_2xx += 1;
+                    } else if matches!(*st_ev, 401 | 403 | 404 | 422) {
                         n_errors += 1;
+                    }
+                    if *blk_ev {
+                        n_blocked += 1;
                     }
                 }
                 let n_distinct = distinct_endpoints.len();
-                if n_distinct >= self.novel_session_min_routes {
+                let n_rare_routes = distinct_endpoints
+                    .iter()
+                    .filter(|&(&(m_ev, rt_ev), &sp)| {
+                        sp >= self.novel_route_surprisal_bits
+                            && !(host_warm && hm_read.is_established_route(m_ev, rt_ev))
+                    })
+                    .count();
+                let is_dc = event.geo.as_ref().map_or(false, |g| g.is_vpn_or_dc);
+                if let Some((seq_prob, corroborated)) =
+                    self.score_session_sequence(win_slice, n_distinct, n_errors, n_rare_routes, is_dc, host_warm)
+                {
+                    if seq_prob >= self.seq_alert_thr {
+                        let seq_sc = if seq_prob >= self.seq_block_thr {
+                            let denom = (1.0 - self.seq_block_thr).max(1e-6);
+                            0.72 + 0.16 * ((seq_prob - self.seq_block_thr) / denom).min(1.0)
+                        } else {
+                            let denom = (self.seq_block_thr - self.seq_alert_thr).max(1e-6);
+                            0.42 + 0.24 * ((seq_prob - self.seq_alert_thr) / denom).min(1.0)
+                        };
+                        novelty_score = novelty_score.max(seq_sc);
+                        let mut ev = Map::new();
+                        ev.insert("seq_prob".into(), Value::from(round_n(seq_prob, 5)));
+                        ev.insert("alert_threshold".into(), Value::from(self.seq_alert_thr));
+                        ev.insert("block_threshold".into(), Value::from(self.seq_block_thr));
+                        ev.insert("window_len".into(), Value::from(win_slice.len() as u64));
+                        ev.insert("distinct_endpoints".into(), Value::from(n_distinct as u64));
+                        ev.insert("rare_routes".into(), Value::from(n_rare_routes as u64));
+                        ev.insert("errors".into(), Value::from(n_errors as u64));
+                        ev.insert("blocked_steps".into(), Value::from(n_blocked as u64));
+                        ev.insert("corroborated_recon".into(), Value::from(corroborated));
+                        ev.insert("host_warm".into(), Value::from(host_warm));
+                        ev.insert("is_dc".into(), Value::from(is_dc));
+                        ev.insert("entity".into(), Value::from(ek.clone()));
+                        reasons.push(Reason::with_evidence(
+                            "ueba",
+                            "AGENTIC_RECON_SEQUENCE_ML",
+                            seq_sc,
+                            format!(
+                                "Session sequence model flagged agentic recon trajectory (p={seq_prob:.4}, len={}, distinct={n_distinct}, errors={n_errors}, blocked={n_blocked})",
+                                win_slice.len()
+                            ),
+                            ev,
+                        ));
+                    }
+                }
+                if host_warm && prof.event_count < self.min_actor_events && n_distinct >= self.novel_session_min_routes {
                     let mut surps: Vec<f64> = distinct_endpoints.values().copied().collect();
                     surps.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
                     let k = self.novel_session_min_routes.min(surps.len());
                     let top_k_mean_surp = surps[..k].iter().sum::<f64>() / k as f64;
-                    let n_rare_routes = distinct_endpoints
-                        .values()
-                        .filter(|&&sp| sp >= self.novel_route_surprisal_bits)
-                        .count();
                     let write_routes: Vec<&str> = distinct_endpoints
                         .iter()
-                        .filter(|&(&(m_ev, _), &sp)| {
-                            matches!(m_ev, "POST" | "PUT" | "PATCH" | "DELETE") && sp >= self.novel_route_surprisal_bits
+                        .filter(|&(&(m_ev, rt_ev), &sp)| {
+                            matches!(m_ev, "POST" | "PUT" | "PATCH" | "DELETE")
+                                && sp >= self.novel_route_surprisal_bits
+                                && !hm_read.is_established_route(m_ev, rt_ev)
                         })
                         .map(|(&(_, rt_ev), _)| rt_ev)
                         .collect();
@@ -1193,22 +1524,29 @@ impl UebaEngine {
                     let distinct_write_prefixes = write_prefixes.len();
                     let asn = event.geo.as_ref().and_then(|g| g.asn.map(|a| a as i64));
                     let country = event.geo.as_ref().map_or("", |g| g.country.as_str());
-                    let is_dc = event.geo.as_ref().map_or(false, |g| g.is_vpn_or_dc);
                     let (rare_origin, origin_lbl) = hm_read.is_rare_origin(asn, country, is_dc);
+                    let high_2xx_clean = win_slice.len() >= 6
+                        && (n_2xx as f64 / win_slice.len() as f64) > 0.80
+                        && n_blocked == 0
+                        && !has_sensitive_write;
 
-                    if top_k_mean_surp >= self.novel_session_mean_surprisal_bits
+                    if !high_2xx_clean
+                        && top_k_mean_surp >= self.novel_session_mean_surprisal_bits
                         && n_rare_routes >= 3
-                        && ((n_rare_writes >= 1 && n_errors >= 1)
+                        && ((n_rare_writes >= 1
+                            && (n_errors >= 2 || (n_errors >= 1 && (is_dc || n_blocked >= 1 || has_sensitive_write))))
                             || (n_rare_writes >= 2
                                 && rare_origin
-                                && (n_errors >= 1 || has_sensitive_write || distinct_write_prefixes >= 2))
+                                && (n_errors >= 1 || has_sensitive_write || (distinct_write_prefixes >= 2 && is_dc)))
                             || (n_errors >= 3 && rare_origin))
                     {
-                        novelty_score = (0.48
-                            + 0.05 * (n_rare_writes.min(4) as f64)
-                            + 0.04 * (n_errors.min(3) as f64)
-                            + if rare_origin { 0.08 } else { 0.0 })
-                            .min(0.78);
+                        novelty_score = novelty_score.max(
+                            (0.48
+                                + 0.05 * (n_rare_writes.min(4) as f64)
+                                + 0.04 * (n_errors.min(3) as f64)
+                                + if rare_origin { 0.08 } else { 0.0 })
+                                .min(0.78),
+                        );
                         let origin_note = if rare_origin {
                             format!(", {origin_lbl}")
                         } else {
@@ -1217,7 +1555,7 @@ impl UebaEngine {
                         let start = win_slice.len().saturating_sub(16);
                         let ses_json: Vec<Value> = win_slice[start..]
                             .iter()
-                            .map(|(t_ev, m_ev, rt_ev, st_ev, sp_ev)| {
+                            .map(|(t_ev, m_ev, rt_ev, st_ev, sp_ev, _, _, _, _)| {
                                 serde_json::json!([
                                     round_n(event.ts - t_ev, 1),
                                     m_ev,
@@ -1401,6 +1739,7 @@ impl UebaEngine {
         } else {
             normalize_route(&event.path).0
         };
+        let route_low_ex = route.to_ascii_lowercase();
         let ek = event.entity_key();
         let hm_arc = self.store.get_host_model(&event.host);
         let mut reasons = Vec::new();
@@ -1410,6 +1749,7 @@ impl UebaEngine {
                 && event.bytes_sent >= self.exfil_min_bytes as i64
                 && event.status < 400
                 && event.status != 101
+                && !is_passive_document_download(&event.method, &event.path, &route_low_ex)
                 && !hm_arc.read().is_normal_route_size(&route, event.bytes_sent.max(0) as u64)
             {
                 let log_b = (event.bytes_sent as f64 + 1.0).log2();
@@ -1472,6 +1812,119 @@ impl UebaEngine {
                         event.ts,
                     );
                     self.store.mark_host_dirty(&event.host);
+                }
+            }
+            if persist && event.client_kind == crate::schema::ClientKind::Other {
+                let hm_read = hm_arc.read();
+                let host_warm = hm_read.is_warm(
+                    self.min_host_events_for_novelty,
+                    self.min_host_clients_for_novelty,
+                    self.min_host_span_sec_for_novelty,
+                );
+                if host_warm || (self.seq_sess.is_some() && self.seq_feat_dim >= 16) {
+                    let r_surp = if host_warm {
+                        hm_read.route_surprisal(&event.method, &route)
+                    } else {
+                        7.0
+                    };
+                    drop(hm_read);
+                    let cutoff_ses = event.ts - self.novel_session_window_sec;
+                    while prof.session_events.front().map_or(false, |e| e.0 < cutoff_ses) {
+                        prof.session_events.pop_front();
+                    }
+                    let route_low = route.to_ascii_lowercase();
+                    let is_recon_hint = self.sensitive_patterns.iter().any(|p| route_low.contains(p.as_str()))
+                        || RECON_HINT_RE.is_match(&event.path);
+                    let p_depth = event.path.split('/').filter(|s| !s.is_empty()).count();
+                    let q_arity = if event.query.is_empty() {
+                        0
+                    } else {
+                        event.query.split('&').filter(|s| !s.is_empty()).count()
+                    };
+                    if prof.session_events.len() >= 16 {
+                        prof.session_events.pop_front();
+                    }
+                    prof.session_events.push_back((
+                        event.ts,
+                        event.method.clone(),
+                        route.clone(),
+                        event.status,
+                        r_surp,
+                        p_depth,
+                        q_arity,
+                        is_recon_hint,
+                        false,
+                    ));
+                    let min_len = if self.seq_feat_dim >= 16 { 4 } else { 5 };
+                    if self.seq_sess.is_some() && prof.session_events.len() >= min_len {
+                        let win_slice: Vec<(f64, String, String, i32, f64, usize, usize, bool, bool)> =
+                            prof.session_events.iter().cloned().collect();
+                        let mut distinct_endpoints: AHashMap<(&str, &str), f64> = AHashMap::new();
+                        let mut n_errors = 0usize;
+                        let mut n_blocked = 0usize;
+                        for (_, m_ev, rt_ev, st_ev, sp_ev, _, _, _, blk_ev) in &win_slice {
+                            let entry = distinct_endpoints
+                                .entry((m_ev.as_str(), rt_ev.as_str()))
+                                .or_insert(*sp_ev);
+                            if *sp_ev > *entry {
+                                *entry = *sp_ev;
+                            }
+                            if matches!(*st_ev, 401 | 403 | 404 | 422) {
+                                n_errors += 1;
+                            }
+                            if *blk_ev {
+                                n_blocked += 1;
+                            }
+                        }
+                        let n_distinct = distinct_endpoints.len();
+                        let hm_r2 = hm_arc.read();
+                        let n_rare_routes = distinct_endpoints
+                            .iter()
+                            .filter(|&(&(m_ev, rt_ev), &sp)| {
+                                sp >= self.novel_route_surprisal_bits
+                                    && !(host_warm && hm_r2.is_established_route(m_ev, rt_ev))
+                            })
+                            .count();
+                        drop(hm_r2);
+                        let is_dc = event.geo.as_ref().map_or(false, |g| g.is_vpn_or_dc);
+                        if let Some((seq_prob, corroborated)) = self
+                            .score_session_sequence(&win_slice, n_distinct, n_errors, n_rare_routes, is_dc, host_warm)
+                        {
+                            if seq_prob >= self.seq_alert_thr {
+                                let seq_sc = if seq_prob >= self.seq_block_thr {
+                                    let denom = (1.0 - self.seq_block_thr).max(1e-6);
+                                    0.72 + 0.16 * ((seq_prob - self.seq_block_thr) / denom).min(1.0)
+                                } else {
+                                    let denom = (self.seq_block_thr - self.seq_alert_thr).max(1e-6);
+                                    0.42 + 0.24 * ((seq_prob - self.seq_alert_thr) / denom).min(1.0)
+                                };
+                                exfil = exfil.max(seq_sc);
+                                let mut ev = Map::new();
+                                ev.insert("seq_prob".into(), Value::from(round_n(seq_prob, 5)));
+                                ev.insert("alert_threshold".into(), Value::from(self.seq_alert_thr));
+                                ev.insert("block_threshold".into(), Value::from(self.seq_block_thr));
+                                ev.insert("window_len".into(), Value::from(win_slice.len() as u64));
+                                ev.insert("distinct_endpoints".into(), Value::from(n_distinct as u64));
+                                ev.insert("rare_routes".into(), Value::from(n_rare_routes as u64));
+                                ev.insert("errors".into(), Value::from(n_errors as u64));
+                                ev.insert("blocked_steps".into(), Value::from(n_blocked as u64));
+                                ev.insert("corroborated_recon".into(), Value::from(corroborated));
+                                ev.insert("host_warm".into(), Value::from(host_warm));
+                                ev.insert("is_dc".into(), Value::from(is_dc));
+                                ev.insert("entity".into(), Value::from(ek.clone()));
+                                reasons.push(Reason::with_evidence(
+                                    "ueba",
+                                    "AGENTIC_RECON_SEQUENCE_ML",
+                                    seq_sc,
+                                    format!(
+                                        "Session sequence model flagged agentic recon trajectory (p={seq_prob:.4}, len={}, distinct={n_distinct}, errors={n_errors}, blocked={n_blocked})",
+                                        win_slice.len()
+                                    ),
+                                    ev,
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             exfil

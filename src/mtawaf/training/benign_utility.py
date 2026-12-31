@@ -176,9 +176,9 @@ WINDOWS_PATHS: list[Pattern] = [
     lambda r: f"C:\\Users\\{r.choice(_GIVEN).lower()}\\Documents\\{r.choice(['Report', 'Export', 'Scan', 'Bericht'])} ({r.randint(1, 9)}).pdf",
     lambda r: f"\\\\{r.choice(['fs01', 'nas', 'files'])}\\{r.choice(['Dept', 'Shared', 'Projects'])}\\{r.randint(2020, 2027)}\\{_w(r)}.xlsx",
     lambda r: f"D:\\Data\\{r.choice(['import', 'export'])}\\{_w(r)}_{r.randint(1, 999)}.csv",
-    lambda r: f"C:\\Program Files\\{r.choice(['Vendor', 'Tools', 'Office'])}\\{_w(r)}.exe",
-    lambda r: f'"C:\\Program Files (x86)\\{r.choice(["Vendor", "App", "Sync"])}\\{r.choice(["client", "sync", "updater"])}.exe" --profile={r.choice(["default", "work", "prod"])} /silent',
-    lambda r: f'"C:\\Program Files\\{r.choice(["Backup", "Monitor", "Agent"])}\\svc.exe" /quiet --log={r.choice(["info", "warn"])}',
+    lambda r: f'C:\\{r.choice(["Program Files", "Program Files (x86)"])}\\{r.choice(["Vendor", "Tools", "Office"])}\\{_w(r)}.exe',
+    lambda r: f'"C:\\{r.choice(["Program Files", "Program Files (x86)"])}\\{r.choice(["Vendor", "App", "Sync"])}\\{r.choice(["client", "sync", "updater"])}.exe" --profile={r.choice(["default", "work", "prod"])} /silent',
+    lambda r: f'"C:\\{r.choice(["Program Files", "Program Files (x86)"])}\\{r.choice(["Backup", "Monitor", "Agent"])}\\svc.exe" /quiet --log={r.choice(["info", "warn"])}',
     lambda r: f'"C:\\Tools\\{r.choice(["cli", "runner", "exporter"])}.exe" --mode={r.choice(["fast", "full"])} --lang={r.choice(["en", "de", "fr"])}',
     lambda r: f"{r.choice(['Scan', 'Photo', 'Brief'])} {r.randint(1, 9)} (copy).{r.choice(['pdf', 'jpg', 'docx'])}",
 ]
@@ -582,6 +582,11 @@ CODE_AND_CLI_DOCS: list[Pattern] = [
     lambda r: f"Troubleshooting note: grep -n \"timeout\" app.log to locate slow upstream calls from {r.choice(_TOWNS)} node {r.randint(1,9)}.",
     lambda r: f"feat({_w(r)}): cache parsed schema for {r.randint(5,60)}m; fixes retry jitter on transient 503 responses.",
     lambda r: f"```sql\nCREATE INDEX idx_{_w(r)}_date ON {_w(r)}_events (created_at, status);\n```",
+    lambda r: f"```sql\nCASE WHEN status = 'paid' THEN 1 ELSE 0 END AS is_paid\n```",
+    lambda r: f"SQL note: use CASE WHEN status = 'active' THEN 1 ELSE 0 END inside SUM() to aggregate conditionally.",
+    lambda r: f"sort={r.choice(['created_at', 'updated_at', 'name', 'priority'])}:{r.choice(['asc', 'desc'])}",
+    lambda r: f"/api/v2/reports/{r.choice(['annual', 'quarterly', 'summary'])}_{r.randint(2020,2026)}.pdf",
+    lambda r: f"C:\\Temp\\export_{r.randint(2020,2026)}.csv",
     lambda r: f"Container note: set `MAX_WORKERS={r.randint(2,16)}` and `READ_TIMEOUT={r.randint(10,60)}s` in your deployment manifest.",
     lambda r: f"Deployment checklist:\n1. Run `docker compose config --quiet` to validate syntax.\n2. Apply updates with `systemctl reload {_w(r)}-worker`.\n3. Inspect recent entries using `grep -n \"warn\" service.log | head -n 20`.",
     lambda r: f"```java\npublic final class Range {{\n  private final int min;\n  private final int max;\n  public boolean contains(int v) {{ return v >= min && v <= max; }}\n}}\n```",
@@ -665,7 +670,32 @@ REGEX_AND_STACKTRACES: list[Pattern] = [
     lambda r: f"WARN parser: skipped malformed line {r.randint(1, 900)} matching /^#?\\s*[a-zA-Z_]+\\s*=\\s*.*$/",
 ]
 
+# W3C CSP violation reports, media streaming codecs/sparams, and browser Client-Hints/JSPB telemetry.
+CSP_AND_STREAMING_TELEMETRY: list[Pattern] = [
+    lambda r: f"default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://{r.choice(['cdn', 'static', 'tag'])}.example.org; img-src * data: blob:; connect-src 'self' https://api.example.org; frame-ancestors 'none';",
+    lambda r: json.dumps({
+        "csp-report": {
+            "document-uri": f"https://shop.example.org/{r.choice(['checkout', 'cart', 'search', 'account'])}",
+            "referrer": "https://portal.example.org/",
+            "violated-directive": r.choice(["script-src-elem", "script-src", "connect-src", "img-src", "style-src"]),
+            "effective-directive": r.choice(["script-src", "connect-src", "img-src"]),
+            "original-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' https://tag.example.net; frame-src 'none'",
+            "blocked-uri": r.choice(["inline", "eval", "https://metrics.example.net/beacon.js"]),
+            "disposition": r.choice(["enforce", "report"]),
+            "status-code": 200,
+        }
+    }, separators=(",", ":")),
+    lambda r: "mime=" + r.choice(['video/webm; codecs="vp9, opus"', 'video/mp4; codecs="avc1.640028, mp4a.40.2"', 'audio/mp4; codecs="mp4a.40.2"']),
+    lambda r: "sparams=expire,ei,ip,id,itag,source,requiressl,xpc,vprv,svpuc,mime,ns,gir,clen,dur,lmt",
+    lambda r: f"https://rr{r.randint(1,9)}---sn-{_tok(r, 8, string.ascii_lowercase + string.digits)}.video.example.org/videoplayback?itag={r.choice([18, 22, 137, 248, 251])}&aitags=133,134,135,136,137&gir=yes&clen={r.randint(100000, 9999999)}",
+    lambda r: f'"Chromium";v="{r.randint(120,136)}", "Not_A Brand";v="24", "Google Chrome";v="{r.randint(120,136)}"',
+    lambda r: f'[1,null,["{r.choice(["en-US", "de-DE", "fr-FR"])}","{r.choice(["1920x1080", "1440x900", "2560x1440"])}",0,[1,2,4,8]],["https://portal.example.org/{r.choice(["login", "dashboard", "search"])}",{r.randint(1700000000, 1799999999)}]]',
+    lambda r: f"ev={r.choice(['select_item', 'view_item', 'page_view', 'script_loaded'])};currency={r.choice(['USD', 'EUR', 'GBP'])};val=${r.randint(10, 499)}.{r.randint(0, 99):02d}",
+    lambda r: f"initiatorType={r.choice(['script', 'fetch', 'xmlhttprequest', 'img'])};nextHopProtocol=h2;transferSize={r.randint(512, 95000)}",
+]
+
 UTILITY_BENIGN_PATTERNS: dict[str, list[Pattern]] = {
+    "util_csp_streaming_telemetry": CSP_AND_STREAMING_TELEMETRY,
     "util_homogeneous_padding": HOMOGENEOUS_PADDING,
     "util_graphql_operations": GRAPHQL_OPERATIONS,
     "util_nested_json_configs": NESTED_JSON_CONFIGS,

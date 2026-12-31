@@ -264,7 +264,7 @@ _EXPLOIT_GRAMMAR_RE = re.compile(
     | \bor\b\s*['"]?\w{1,12}['"]?\s*(?:=|like)\s*['"]?\w{0,12} | \b(?:and|or)\s+\d+\s*=\s*\d+
     | ['")]\s*(?:or|and)\s+(?:true|false|not|\d) | ['")]\s*order\s+by\s+\d | \b(?:or|and)\s+(?:true|false)\s*(?:;|--|\#|%23|/\*)
     | \border\s+by\s+\d+\s*(?:;|--|\#|%23|/\*) | fd00:ec2::254 | localtest\.me | %0a\s*(?:set-cookie|location|content-|x-)\w* | ['"]\s*(?:or|and|xor|\|\||&&)\s | `\s*(?:\|\||&&)\s
-    | ['")]\s*(?:--(?:[\s-]|$)|\#(?=\s|$|%0a|%23)|/\*) | \d\s*(?:--(?:[\s-]|$)|\#$) | /\*!\d+ | /\*\*/ | /\*[^*/]{0,40}\*/ | ;\s*(?:drop|delete|insert|update|select|shutdown|exec|declare)\b
+    | ['")]\s*(?:--(?:[\s-]|$)|\#(?=\s|$|%0a|%23)|/\*) | \d\s*(?:--(?:\s|\+|$|-(?=\s|$))|\#$) | /\*!\d+ | /\*\*/ | /\*[^*/]{0,40}\*/ | ;\s*(?:drop|delete|insert|update|select|shutdown|exec|declare)\b
     | @@version | information_schema | sysobjects | xp_cmdshell | into\s+(?:out|dump)file
     | \b(?:insert\s+into|delete\s+from|drop\s+(?:table|database)|update\s+\w+\s+set|declare\s+@)
     | \b(?:char|concat|chr|ascii|substring|cast)\s*\( | 0x[0-9a-f]{6,}
@@ -310,6 +310,9 @@ _EXPLOIT_GRAMMAR_RE = re.compile(
     | \b(?:drop|truncate)\s+(?:table|database)\b | \bgrant\s+(?:all|connect|select)\b | \bexec(?:ute)?\s+(?:master\.|xp_|sp_)
     | /\*[^*]{0,32}\*/\s*(?:union|select|sleep|pg_sleep|benchmark|waitfor|from|where)\b
     | ['")]\s*(?:and|or|having)\s+\d{1,6}\s*[=<>!]+\s*\d{1,6}
+    | \bcase\s+when\s*\(?\s*(?:\d+\s*=\s*\d+|'[^']+'\s*=\s*'[^']+'|true)\s*\)?\s+then\b[\s\S]{0,80}\b(?:else|end)\b
+    | \b(?:iif|elt)\s*\(\s*1\s*=\s*1\b | \brandomblob\s*\( | \bexp\s*\(\s*~\s*\(
+    | \{cat,/etc/ | /dev/tcp/ | \bclass\.module\.classloader\b
     | (?:^|[/\\])(?:web-inf|meta-inf)[/\\]
     | (?:wp-config\.php|docker-compose\.ya?ml|sftp-config\.json|\.netrc|\.pgpass|id_rsa|id_ed25519)
     | \.(?:php|jsp|asp|aspx|env|ya?ml|conf|ini)\.(?:bak|old|orig|save|swp)\b

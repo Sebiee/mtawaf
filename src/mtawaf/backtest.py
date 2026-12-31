@@ -248,6 +248,22 @@ class TrafficPredicate:
             )
         )
 
+    def targets_public_get_entrypoint(self) -> bool:
+        """True when predicate would block/challenge unanchored public landing, icon, or static doc GET pages."""
+        if self.header_name is not None:
+            return False
+        if self.method is not None and self.method.upper() not in ("GET", "HEAD"):
+            return False
+        if self.route_template is None and self.path_prefix == "/":
+            return True
+        if self.route_template is not None:
+            rl = self.route_template.lower()
+            if rl in {"/", "/index.html", "/index.htm", "/favicon", "/favicon.ico", "/robots.txt", "/sitemap.xml"}:
+                return True
+            if rl.startswith(("/docs/", "/doc/", "/manual/")) and rl.endswith((".html", ".htm", ".md", ".pdf", ".txt")):
+                return True
+        return False
+
     def specificity(self) -> int:
         vals = (
             self.host,
@@ -292,7 +308,7 @@ class TrafficPredicate:
             asn = ref.asn
             ip_pfx = ref.ip_prefix or None
             ua_fam = ref.ua_family or None
-            pfx = ref.path_prefix or None
+            pfx = ref.path_prefix if (ref.path_prefix and ref.path_prefix != "/") else None
             method = ref.method or None
             route = ref.route_template or None
         else:
@@ -300,7 +316,8 @@ class TrafficPredicate:
             asn = ref.geo.asn if ref.geo is not None else None
             ip_pfx = ip_prefix_token(ref.client_ip) or None
             ua_fam = ua_family_token(ref.user_agent) or None
-            pfx = extract_path_prefix(ref.path)
+            raw_pfx = extract_path_prefix(ref.path)
+            pfx = raw_pfx if (raw_pfx and raw_pfx != "/") else None
             method = ref.method.upper() if ref.method else None
             route = ref.route_template or normalize_route(ref.path)[0]
 
@@ -350,6 +367,8 @@ class TrafficPredicate:
         seen: set[str] = {self.key()}
         for patch in additions:
             cand = replace(self, **patch)
+            if cand.targets_public_get_entrypoint():
+                continue
             ck = cand.key()
             if ck not in seen:
                 seen.add(ck)
@@ -608,7 +627,7 @@ class HistoricalBacktestGate:
         if not candidate.has_attacker_anchor():
             found_anchored = False
             for variant in candidate.narrowed_variants(ref_event):
-                if not variant.has_attacker_anchor():
+                if not variant.has_attacker_anchor() or variant.targets_public_get_entrypoint():
                     continue
                 rep = self._score_predicate(variant, samples, desired_action=desired_action, narrowed=True)
                 if rep.benign_matches == 0 and rep.recommended_action in ("block", "step_up"):
@@ -622,15 +641,23 @@ class HistoricalBacktestGate:
                     recommended_action="alert_only",
                     reason="unanchored route/path cohort capped at alert_only",
                 )
-        elif best.benign_matches > 0:
+        elif best.benign_matches > 0 or best.predicate.targets_public_get_entrypoint():
+            found_safe = False
             for variant in candidate.narrowed_variants(ref_event):
-                if not variant.has_attacker_anchor():
+                if not variant.has_attacker_anchor() or variant.targets_public_get_entrypoint():
                     continue
                 rep = self._score_predicate(variant, samples, desired_action=desired_action, narrowed=True)
                 if rep.benign_matches == 0:
                     best = rep
                     self.narrowed_total += 1
+                    found_safe = True
                     break
+            if not found_safe and best.predicate.targets_public_get_entrypoint():
+                best = replace(
+                    best,
+                    recommended_action="alert_only",
+                    reason="public landing/doc GET entrypoint protected from auto-mitigation",
+                )
 
         if best.recommended_action == "block":
             self.approved_block_total += 1

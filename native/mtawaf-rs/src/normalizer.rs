@@ -355,7 +355,12 @@ pub static BOUNDARY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)boundary=(?:"([^"]+)"|([^;\s]+))"#).unwrap());
 static CD_NAME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bname="([^"]*)""#).unwrap());
 static CD_FILENAME_ALL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\bfilename(\*)?\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\r\n]+))"#).unwrap()
+    Regex::new(r#"(?i)\bfilename(\*(?:\d+\*?|\s*))?\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^;\r\n]+))"#).unwrap()
+});
+static RFC2047_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"=\?([^?]+)\?([BbQq])\?([^?]*)\?=").unwrap());
+static RFC2231_CONT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bfilename\*(\d+)(\*)?\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^;\r\n]+))"#).unwrap()
 });
 static PART_CT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^content-type:\s*([^\r\n]+)").unwrap());
@@ -366,14 +371,14 @@ pub static SUSPECT_STD_HDR_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static PROTO_OR_MONGO_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:__proto__|constructor(?:\.|\[)|\[\$(?:ne|gt|gte|lt|lte|nin|regex|where|expr)\])")
+    Regex::new(r"(?i)(?:(?:^|[.\[])(?:__proto__|prototype|constructor)(?:$|[.\]])|(?:^|[.\[])\$[a-zA-Z]{2,20}\b|class\.module\.classloader)")
         .unwrap()
 });
 static SAFE_AMP_TRANSFORM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)^[a-z0-9._-]+(?:;\s*[a-z0-9._-]+=(?:"[a-z0-9._-]+"|[a-z0-9._-]+))*$"#).unwrap()
 });
 static STATIC_EXT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^/(?:org\.richfaces\.resources|javax\.faces\.resource)/[^;]+|\.(?:js|css|ecss|png|gif|jpe?g|ico|svg|woff2?|ttf|map)(?:\.jsf)?$)")
+    Regex::new(r"(?i)(?:^/(?:org\.richfaces\.resources|javax\.faces\.resource)/[^;]+|^/(?:favicon|apple-touch-icon(?:-precomposed)?)$|\.(?:js|css|ecss|png|gif|jpe?g|ico|svg|woff2?|ttf|map)(?:\.jsf)?$)")
         .unwrap()
 });
 static JSF_BENIGN_QUERY_RE: LazyLock<Regex> =
@@ -417,7 +422,7 @@ static API_TOKEN_RE: LazyLock<Regex> =
 static OVERLONG_UTF8_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)%(?:c0%a|e0%80%a)([ef])").unwrap());
 static OVERLONG_MULTI_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)%(?:e0%80|f0%80%80|f8%80%80%80|fc%80%80%80%80)%([89ab][0-9a-f])").unwrap()
+    Regex::new(r"(?i)%(?:e0|f0%80|f8%80%80|fc%80%80%80)%(8[01])%([89ab][0-9a-f])").unwrap()
 });
 static OVERLONG_2B_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)%(c[01])%([0-9a-f]{2})").unwrap());
@@ -432,9 +437,9 @@ static SHELL_VAR_TAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(/(?:bin|etc)/(?:cat|sh|bash|passwd|shadow))\$[A-Za-z_][A-Za-z0-9_]{0,15}\b").unwrap()
 });
 static MYSQL_VER_COMMENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)/\*!\d*\s*(.*?)\s*\*/").unwrap());
+    LazyLock::new(|| Regex::new(r"/\*!\d*\s*([\s\S]{0,512}?)\s*\*/").unwrap());
 static INLINE_BLOCK_COMMENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/\*[^*]{0,256}(?:\*+(?:[^/*][^*]{0,256})?)*\*/").unwrap());
+    LazyLock::new(|| Regex::new(r"/\*[^*]{0,256}\*+(?:[^/*][^*]{0,256}\*+)*/").unwrap());
 static STR_CONCAT_SQ_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"'([A-Za-z0-9_./:-]{1,32})'\s*(?:\+|\|\|)\s*'([A-Za-z0-9_./:-]{1,32})'").unwrap()
 });
@@ -579,6 +584,22 @@ pub fn is_id_segment(seg: &str) -> bool {
 #[inline]
 pub fn is_dynamic_segment(seg: &str) -> bool {
     is_id_segment(seg) || SEG_TOKEN_RE.is_match(seg)
+}
+
+#[inline]
+pub fn is_opaque_high_entropy_id(res_id: &str) -> bool {
+    if res_id.is_empty() {
+        return false;
+    }
+    if SEG_UUID_RE.is_match(res_id) {
+        return true;
+    }
+    if res_id.bytes().all(|b| b.is_ascii_digit()) || res_id.len() < 16 {
+        return false;
+    }
+    let has_digit = res_id.bytes().any(|b| b.is_ascii_digit());
+    let has_alpha = res_id.bytes().any(|b| b.is_ascii_alphabetic());
+    has_digit && has_alpha && shannon_entropy(res_id) >= 3.0
 }
 
 #[inline]
@@ -773,7 +794,11 @@ pub fn has_suspect_path_chars(path: &str) -> bool {
     let cl_low = cleaned.to_ascii_lowercase();
     if [
         "/web-inf/", "/meta-inf/", "/etc/", "/proc/", "/actuator/",
+        "/var/", "/root/", "/boot", "/usr/", "/opt/", "/home/", "/tmp/", "/dev/", "/sys/", "/srv/",
+        "/windows/", "/winnt/", "/inetpub/",
         ".env", ".bak", ".swp", ".old", ".sql",
+        ".ini", ".conf", ".cfg", ".pem", ".key", ".htpasswd", ".htaccess",
+        "id_rsa", "id_ed25519", "passwd", "shadow",
     ]
     .iter()
     .any(|m| cl_low.contains(m))
@@ -868,12 +893,195 @@ pub fn percent_decode_plus(s: &str) -> String {
 }
 
 #[inline]
+fn c_nibble_overflow_byte(c1: u8, c2: u8) -> u8 {
+    let hi = if c1.is_ascii_digit() {
+        (c1 - b'0') as u16
+    } else {
+        (c1.to_ascii_lowercase() - b'a' + 10) as u16
+    };
+    let lo = if c2.is_ascii_digit() {
+        (c2 - b'0') as u16
+    } else {
+        (c2.to_ascii_lowercase() - b'a' + 10) as u16
+    };
+    (((hi << 4) + lo) & 0xFF) as u8
+}
+
+#[inline]
+fn is_non_hex_alnum(b: u8) -> bool {
+    matches!(b, b'g'..=b'z' | b'G'..=b'Z')
+}
+
+fn decode_nibble_overflow_overlong(val: &str) -> Cow<'_, str> {
+    let bytes = val.as_bytes();
+    if bytes.len() < 6 {
+        return Cow::Borrowed(val);
+    }
+    let mut has_non_hex_pct = false;
+    let mut k = 0usize;
+    while k + 2 < bytes.len() {
+        if bytes[k] == b'%'
+            && bytes[k + 1].is_ascii_alphanumeric()
+            && bytes[k + 2].is_ascii_alphanumeric()
+            && (is_non_hex_alnum(bytes[k + 1]) || is_non_hex_alnum(bytes[k + 2]))
+        {
+            has_non_hex_pct = true;
+            break;
+        }
+        k += 1;
+    }
+    if !has_non_hex_pct {
+        return Cow::Borrowed(val);
+    }
+
+    let mut out = String::with_capacity(val.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 5 < bytes.len()
+            && bytes[i + 1].is_ascii_alphanumeric()
+            && bytes[i + 2].is_ascii_alphanumeric()
+            && bytes[i + 3] == b'%'
+            && bytes[i + 4].is_ascii_alphanumeric()
+            && bytes[i + 5].is_ascii_alphanumeric()
+        {
+            let start = i;
+            let mut n_trips = 0usize;
+            let mut run_has_non_hex = false;
+            while i + 2 < bytes.len()
+                && bytes[i] == b'%'
+                && bytes[i + 1].is_ascii_alphanumeric()
+                && bytes[i + 2].is_ascii_alphanumeric()
+            {
+                if is_non_hex_alnum(bytes[i + 1]) || is_non_hex_alnum(bytes[i + 2]) {
+                    run_has_non_hex = true;
+                }
+                n_trips += 1;
+                i += 3;
+            }
+            if !run_has_non_hex {
+                out.push_str(&val[start..i]);
+                continue;
+            }
+            let mut bs = Vec::with_capacity(n_trips);
+            for t in 0..n_trips {
+                let off = start + 3 * t;
+                bs.push(c_nibble_overflow_byte(bytes[off + 1], bytes[off + 2]));
+            }
+            let mut ti = 0usize;
+            while ti < n_trips {
+                let b0 = bs[ti];
+                if (b0 == 0xC0 || b0 == 0xC1) && ti + 1 < n_trips {
+                    let b1 = bs[ti + 1];
+                    let ch_code = if (0x20..=0x7E).contains(&b1) {
+                        b1 as u32
+                    } else {
+                        (((b0 & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32)
+                    };
+                    if (0x20..=0x7E).contains(&ch_code) {
+                        out.push(ch_code as u8 as char);
+                        ti += 2;
+                        continue;
+                    }
+                } else if matches!(b0, 0xE0 | 0xF0 | 0xF8 | 0xFC) {
+                    let pad = match b0 {
+                        0xE0 => 0usize,
+                        0xF0 => 1usize,
+                        0xF8 => 2usize,
+                        _ => 3usize,
+                    };
+                    if ti + pad + 2 < n_trips
+                        && (0..pad).all(|p| bs[ti + 1 + p] == 0x80)
+                        && (bs[ti + pad + 1] == 0x80 || bs[ti + pad + 1] == 0x81)
+                        && (0x80..=0xBF).contains(&bs[ti + pad + 2])
+                    {
+                        let ch_code = ((bs[ti + pad + 1] & 0x01) << 6) | (bs[ti + pad + 2] & 0x3F);
+                        if (0x20..=0x7E).contains(&ch_code) {
+                            out.push(ch_code as char);
+                            ti += pad + 3;
+                            continue;
+                        }
+                    }
+                }
+                let off = start + 3 * ti;
+                out.push_str(&val[off..off + 3]);
+                ti += 1;
+            }
+            continue;
+        }
+        let ch = val[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Cow::Owned(out)
+}
+
+fn replace_bare_overlong_cont(s: &str) -> String {
+    let bytes = s.as_bytes();
+    if bytes.len() < 5 {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'%' {
+            let hx = &bytes[i + 1..i + 3];
+            let is_af = hx.eq_ignore_ascii_case(b"af");
+            let is_bs = hx.eq_ignore_ascii_case(b"9c") || hx.eq_ignore_ascii_case(b"dc");
+            if is_af || is_bs {
+                let pre_dots = i >= 2 && &bytes[i - 2..i] == b"..";
+                let post_dots = i + 5 <= bytes.len() && &bytes[i + 3..i + 5] == b"..";
+                if pre_dots || post_dots {
+                    out.push_str(&s[last..i]);
+                    out.push(if is_af { '/' } else { '\\' });
+                    i += 3;
+                    last = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return s.to_string();
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+fn replace_latin1_overlong_2b(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c0) = it.next() {
+        if c0 == '\u{00c0}' || c0 == '\u{00c1}' {
+            if let Some(&c1) = it.peek() {
+                let u1 = c1 as u32;
+                if (0x80..=0xBF).contains(&u1) {
+                    let code = (((c0 as u32) & 0x1F) << 6) | (u1 & 0x3F);
+                    if matches!(code, 0x2E | 0x2F | 0x5C) {
+                        out.push(code as u8 as char);
+                        it.next();
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(c0);
+    }
+    out
+}
+
+#[inline]
 fn decode_overlong_utf8_slashes(val: &str) -> String {
     if !val.contains('%') {
         return val.to_string();
     }
-    let out = OVERLONG_MULTI_RE.replace_all(val, |caps: &regex::Captures| {
-        let code = u8::from_str_radix(&caps[1], 16).unwrap_or(0) & 0x3F;
+    let step0 = decode_nibble_overflow_overlong(val);
+    let out = OVERLONG_MULTI_RE.replace_all(&step0, |caps: &regex::Captures| {
+        let b_hi = u8::from_str_radix(&caps[1], 16).unwrap_or(0) & 0x01;
+        let b_lo = u8::from_str_radix(&caps[2], 16).unwrap_or(0) & 0x3F;
+        let code = (b_hi << 6) | b_lo;
         if code >= 0x20 {
             (code as char).to_string()
         } else {
@@ -904,6 +1112,9 @@ fn decode_overlong_utf8_slashes(val: &str) -> String {
             }
         })
         .into_owned();
+    if out.contains("..") && out.contains('%') {
+        out = replace_bare_overlong_cont(&out);
+    }
     if out.contains("%u") || out.contains("%U") {
         out = IIS_UNICODE_ESC_RE
             .replace_all(&out, |caps: &regex::Captures| {
@@ -1196,6 +1407,8 @@ fn needs_canonicalize_pass(s: &str) -> bool {
                 c,
                 '\u{00ff}'
                     | '\u{00fe}'
+                    | '\u{00c0}'
+                    | '\u{00c1}'
                     | '\u{3002}'
                     | '\u{ff0e}'
                     | '\u{ff61}'
@@ -1235,6 +1448,9 @@ pub fn canonicalize_leaf<'a>(zone: &str, val: &'a str, max_passes: usize) -> Cow
             out = decode_overlong_utf8_slashes(&out);
         }
         if !out.is_ascii() {
+            if out.contains('\u{00c0}') || out.contains('\u{00c1}') {
+                out = replace_latin1_overlong_2b(&out);
+            }
             if out.contains('\u{3002}') || out.contains('\u{ff0e}') || out.contains('\u{ff61}') {
                 out = out.replace('\u{ff0e}', ".");
                 out = replace_compat_ascii_dots(&out);
@@ -1763,6 +1979,8 @@ fn collect_json_leaves(
                     || k.contains("..")
                     || (k == "prototype" && kp.ends_with("constructor.prototype"))
                     || (k == "constructor" && matches!(v, Value::Object(m) if m.contains_key("prototype")))
+                    || PROTO_OR_MONGO_KEY_RE.is_match(k)
+                    || PROTO_OR_MONGO_KEY_RE.is_match(&kp)
                     || EXPLOIT_META_RE.is_match(k);
                 if is_susp_key {
                     let v_raw = serde_json::to_string(v).unwrap_or_default();
@@ -1942,26 +2160,123 @@ pub fn parse_multipart_parts_detailed(
             .captures(hdr_block)
             .map(|c| c[1].to_string())
             .unwrap_or_else(|| "part".to_string());
+        fn unescape_quoted_pair(s: &str) -> String {
+            if !s.contains('\\') {
+                return s.to_string();
+            }
+            let mut out = String::with_capacity(s.len());
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(&nx) = chars.peek() {
+                        if nx == '"' || nx == '\\' {
+                            out.push(nx);
+                            chars.next();
+                            continue;
+                        }
+                    }
+                }
+                out.push(c);
+            }
+            out
+        }
+
+        fn decode_rfc2047(s: &str) -> String {
+            if !s.contains("=?") {
+                return s.to_string();
+            }
+            RFC2047_WORD_RE
+                .replace_all(s, |caps: &regex::Captures| {
+                    let kind = &caps[2];
+                    let data = &caps[3];
+                    if kind.eq_ignore_ascii_case("b") {
+                        let unpad = data.trim_end_matches('=');
+                        if let Ok(raw) = STANDARD_NO_PAD.decode(unpad).or_else(|_| STANDARD.decode(data)) {
+                            return String::from_utf8_lossy(&raw).into_owned();
+                        }
+                    } else if kind.eq_ignore_ascii_case("q") {
+                        let mut bytes = Vec::with_capacity(data.len());
+                        let db = data.as_bytes();
+                        let mut i = 0;
+                        while i < db.len() {
+                            if db[i] == b'_' {
+                                bytes.push(b' ');
+                                i += 1;
+                            } else if db[i] == b'=' && i + 2 < db.len() {
+                                if let (Some(h), Some(l)) = (
+                                    (db[i + 1] as char).to_digit(16),
+                                    (db[i + 2] as char).to_digit(16),
+                                ) {
+                                    bytes.push(((h << 4) | l) as u8);
+                                    i += 3;
+                                    continue;
+                                }
+                                bytes.push(db[i]);
+                                i += 1;
+                            } else {
+                                bytes.push(db[i]);
+                                i += 1;
+                            }
+                        }
+                        return String::from_utf8_lossy(&bytes).into_owned();
+                    }
+                    caps[0].to_string()
+                })
+                .into_owned()
+        }
+
         let mut fn_vals: Vec<String> = Vec::new();
         for caps in CD_FILENAME_ALL_RE.captures_iter(hdr_block) {
-            let is_ext = caps.get(1).is_some();
+            let suffix = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            if suffix.starts_with('*') && suffix.len() > 1 && suffix.as_bytes()[1].is_ascii_digit() {
+                continue;
+            }
             let raw_fn = caps
                 .get(2)
                 .or_else(|| caps.get(3))
                 .or_else(|| caps.get(4))
-                .map(|m| m.as_str().trim())
-                .unwrap_or("");
-            let decoded = if is_ext {
+                .map(|m| unescape_quoted_pair(m.as_str().trim()))
+                .unwrap_or_default();
+            let decoded = if suffix == "*" {
                 if let Some((_, right)) = raw_fn.split_once("''") {
                     percent_decode(right)
                 } else {
-                    percent_decode(raw_fn)
+                    percent_decode(&raw_fn)
                 }
             } else {
-                raw_fn.to_string()
+                raw_fn
             };
+            let decoded = decode_rfc2047(&decoded);
             if !decoded.is_empty() && !fn_vals.contains(&decoded) {
                 fn_vals.push(decoded);
+            }
+        }
+        let mut cont_parts: Vec<(usize, bool, String)> = Vec::new();
+        for caps in RFC2231_CONT_RE.captures_iter(hdr_block) {
+            let idx_c = caps[1].parse::<usize>().unwrap_or(0);
+            let is_ext_c = caps.get(2).is_some();
+            let val_c = caps
+                .get(3)
+                .or_else(|| caps.get(4))
+                .or_else(|| caps.get(5))
+                .map(|m| unescape_quoted_pair(m.as_str().trim()))
+                .unwrap_or_default();
+            cont_parts.push((idx_c, is_ext_c, val_c));
+        }
+        if !cont_parts.is_empty() {
+            cont_parts.sort_by_key(|t| t.0);
+            let any_ext = cont_parts.iter().any(|t| t.1);
+            let mut joined: String = cont_parts.into_iter().map(|t| t.2).collect();
+            if any_ext {
+                joined = if let Some((_, right)) = joined.split_once("''") {
+                    percent_decode(right)
+                } else {
+                    percent_decode(&joined)
+                };
+            }
+            let joined = decode_rfc2047(&joined);
+            if !joined.is_empty() && !fn_vals.contains(&joined) {
+                fn_vals.push(joined);
             }
         }
         let filename = fn_vals.join("\n");
@@ -1996,7 +2311,7 @@ pub fn extract_payload_leaves(
             return;
         }
         let (pre_masked, pre_dec) = extract_decoded_data_uris(val);
-        let canon = canonicalize_leaf(zone, pre_masked.as_ref(), 2);
+        let canon = canonicalize_leaf(zone, pre_masked.as_ref(), 4);
         let (masked, post_dec) = extract_decoded_data_uris(canon.as_ref());
         let cleaned = redact_pii(masked.as_ref());
         let cleaned_s = cleaned.as_ref();
@@ -2010,7 +2325,7 @@ pub fn extract_payload_leaves(
                 break;
             }
             let dz = format!("DATA_URI_DECODED:{zone}");
-            let dec_canon = canonicalize_leaf(&dz, &dec, 2);
+            let dec_canon = canonicalize_leaf(&dz, &dec, 4);
             let dec_clean = redact_pii(dec_canon.as_ref());
             let dec_s = dec_clean.as_ref();
             let dh = dec_s.char_indices().nth(512).map(|(i, _)| i).unwrap_or(dec_s.len());
@@ -2047,7 +2362,7 @@ pub fn extract_payload_leaves(
                                     break;
                                 }
                                 let dz = format!("B64_DECODED:{bz}");
-                                let dcanon_c = canonicalize_leaf(&dz, &bv, 2);
+                                let dcanon_c = canonicalize_leaf(&dz, &bv, 4);
                                 let dcanon = redact_pii(dcanon_c.as_ref());
                                 let d_s = dcanon.as_ref();
                                 let dh = d_s.char_indices().nth(512).map(|(i, _)| i).unwrap_or(d_s.len());
@@ -2061,7 +2376,7 @@ pub fn extract_payload_leaves(
                 }
                 if !pushed_json && leaves.len() < max_leaves {
                     let dz = format!("B64_DECODED:{zone}");
-                    let dcanon_c = canonicalize_leaf(&dz, &bt_full, 2);
+                    let dcanon_c = canonicalize_leaf(&dz, &bt_full, 4);
                     let dcanon = redact_pii(dcanon_c.as_ref());
                     let d_s = dcanon.as_ref();
                     let dh = d_s.char_indices().nth(512).map(|(i, _)| i).unwrap_or(d_s.len());

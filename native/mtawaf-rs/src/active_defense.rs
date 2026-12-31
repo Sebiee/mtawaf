@@ -376,10 +376,41 @@ impl ActiveDefenseEngine {
         if !event.method.eq_ignore_ascii_case("GET") && !event.method.eq_ignore_ascii_case("HEAD") {
             return false;
         }
-        event
-            .headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.to_ascii_lowercase().contains("text/html"))
+        if event.bearer_principal.as_deref().map_or(false, |s| !s.is_empty()) {
+            return false;
+        }
+        let mut saw_html_accept = false;
+        for (k, v) in &event.headers {
+            if k.eq_ignore_ascii_case("accept") && v.to_ascii_lowercase().contains("text/html") {
+                saw_html_accept = true;
+            } else if (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-api-key"))
+                && !v.trim().is_empty()
+            {
+                return false;
+            } else if k.eq_ignore_ascii_case("x-requested-with")
+                && v.trim().eq_ignore_ascii_case("xmlhttprequest")
+            {
+                return false;
+            } else if k.eq_ignore_ascii_case("sec-fetch-mode") {
+                let m = v.trim();
+                if !m.is_empty()
+                    && !m.eq_ignore_ascii_case("navigate")
+                    && !m.eq_ignore_ascii_case("nested-navigate")
+                {
+                    return false;
+                }
+            }
+        }
+        if !saw_html_accept {
+            return false;
+        }
+        if !event.user_agent.is_empty() {
+            let ua_l = event.user_agent.to_ascii_lowercase();
+            if !ua_l.contains("mozilla/") && !ua_l.contains("opera/") {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn issue_pow_challenge(&self, event: &RequestEvent, risk_score: f64) -> (String, i32) {
@@ -665,7 +696,7 @@ impl ActiveDefenseEngine {
         ttl_sec: Option<i64>,
         detail: &str,
     ) {
-        if !matches!(action, "block" | "step_up") {
+        if !matches!(action, "block" | "step_up") || predicate.targets_public_get_entrypoint() {
             return;
         }
         let s = self.cfg.load();
@@ -833,6 +864,9 @@ impl ActiveDefenseEngine {
             let Ok(pred) = serde_json::from_value::<TrafficPredicate>(pred_v.clone()) else {
                 continue;
             };
+            if pred.targets_public_get_entrypoint() {
+                continue;
+            }
             let act = row.get("action").and_then(|v| v.as_str()).unwrap_or("step_up");
             let detail = row.get("detail").and_then(|v| v.as_str()).unwrap_or("");
             let ttl = ((exp - now_ts).ceil() as i64).max(1);

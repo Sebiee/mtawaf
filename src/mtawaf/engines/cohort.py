@@ -261,7 +261,7 @@ class CohortCampaignEngine:
                     n_4xx += 1
                     if st == 404:
                         paths_404.add(rt)
-                elif 500 <= st < 600:
+                elif st == 500:
                     n_5xx += 1
                     ips_5xx.add(ip)
                 if bad:
@@ -287,11 +287,20 @@ class CohortCampaignEngine:
             score = 0.0
             desired_act = "block"
 
-            if len(bad_ips) >= self.min_bad_signal_ips and n_bad >= self.min_bad_signal_events:
+            if (
+                len(bad_ips) >= self.min_bad_signal_ips
+                and n_bad >= self.min_bad_signal_events
+                and (n_bad * 2 >= total or n_2xx <= n_bad)
+            ):
                 score = 0.86
                 desired_act = "block"
                 triggered = f"exploit pressure ({n_bad} events across {len(bad_ips)} IPs)"
-            elif n_5xx >= self.min_5xx_events and len(ips_5xx) >= self.min_5xx_ips and base_5xx < 0.10:
+            elif (
+                n_5xx >= self.min_5xx_events
+                and len(ips_5xx) >= self.min_5xx_ips
+                and base_5xx < 0.10
+                and n_5xx * 2 >= total
+            ):
                 score = 0.84
                 desired_act = "block"
                 triggered = f"5xx crash induction ({n_5xx} errors across {len(ips_5xx)} IPs)"

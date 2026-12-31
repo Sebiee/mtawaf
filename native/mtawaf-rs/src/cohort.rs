@@ -413,7 +413,7 @@ impl CohortCampaignEngine {
                     if it.status == 404 {
                         paths_404.insert(it.route.as_str());
                     }
-                } else if (500..600).contains(&it.status) {
+                } else if it.status == 500 {
                     n_5xx += 1;
                     ips_5xx.insert(it.ip.as_str());
                 }
@@ -451,11 +451,18 @@ impl CohortCampaignEngine {
             let mut score = 0.0f64;
             let mut desired_act = "block";
 
-            if bad_ips.len() >= self.min_bad_signal_ips && n_bad >= self.min_bad_signal_events {
+            if bad_ips.len() >= self.min_bad_signal_ips
+                && n_bad >= self.min_bad_signal_events
+                && (n_bad * 2 >= total || n_2xx <= n_bad)
+            {
                 score = 0.86;
                 desired_act = "block";
                 triggered = format!("exploit pressure ({n_bad} events across {} IPs)", bad_ips.len());
-            } else if n_5xx >= self.min_5xx_events && ips_5xx.len() >= self.min_5xx_ips && base_5xx < 0.10 {
+            } else if n_5xx >= self.min_5xx_events
+                && ips_5xx.len() >= self.min_5xx_ips
+                && base_5xx < 0.10
+                && n_5xx * 2 >= total
+            {
                 score = 0.84;
                 desired_act = "block";
                 triggered = format!("5xx crash induction ({n_5xx} errors across {} IPs)", ips_5xx.len());

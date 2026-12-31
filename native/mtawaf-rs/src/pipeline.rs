@@ -6,7 +6,8 @@ use crate::body_limits::BodyLimits;
 use crate::burst_abuse::{BurstAbuseTracker, RouteBaselineStore, ATTACK_HIT_SCORE};
 use crate::geo::{MaxMindGeoResolver, StaticGeoResolver, DEFAULT_VPN_DC_ASNS};
 use crate::normalizer::{
-    decompress_bounded, extract_bearer_principal, extract_hashed_session_id, is_static_asset, normalize_route,
+    decompress_bounded, extract_bearer_principal, extract_hashed_session_id, is_opaque_high_entropy_id,
+    is_static_asset, normalize_route,
 };
 use crate::payload_ml::{PayloadMlConfig, PayloadMlEngine};
 use crate::policy::{apply_exceptions, combine_decision, parse_yaml_section, reason_capability_key, PolicyConfig};
@@ -167,7 +168,7 @@ pub struct MtawafPipeline {
     pub backtest_gate: Arc<HistoricalBacktestGate>,
     pub cohort_engine: Arc<CohortCampaignEngine>,
     pub summarizer: Arc<AsyncCampaignSummarizer>,
-    earned_regular: Box<[Mutex<LruCache<(String, String), [u64; 3], RandomState>>]>,
+    earned_regular: Box<[Mutex<LruCache<(String, String), [u64; 4], RandomState>>]>,
     req_corr: Box<[Mutex<LruCache<String, (bool, i32), RandomState>>]>,
     pub total_events: AtomicU64,
     pub upstream_blocked_total: AtomicU64,
@@ -241,7 +242,7 @@ impl MtawafPipeline {
         let summarizer = Arc::new(AsyncCampaignSummarizer::from_yaml(cfg.summarizer.as_ref()));
 
         let er_cap = NonZeroUsize::new(EARNED_REGULAR_PER_SHARD).unwrap();
-        let earned_regular: Box<[Mutex<LruCache<(String, String), [u64; 3], RandomState>>]> = (0..EARNED_REGULAR_SHARDS)
+        let earned_regular: Box<[Mutex<LruCache<(String, String), [u64; 4], RandomState>>]> = (0..EARNED_REGULAR_SHARDS)
             .map(|_| Mutex::new(LruCache::with_hasher(er_cap, RandomState::new())))
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -252,8 +253,25 @@ impl MtawafPipeline {
                 }
             }
             if let Some(raw_cohorts) = db.get_kv("cohort_mitigations_v1") {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw_cohorts) {
-                    active_defense.load_active_cohorts(&v, current_unix_ts());
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_cohorts) {
+                    let mut filtered = Vec::new();
+                    for row in arr {
+                        let ok = row
+                            .get("predicate")
+                            .and_then(|pv| serde_json::from_value::<crate::backtest::TrafficPredicate>(pv.clone()).ok())
+                            .map_or(false, |pred| {
+                                if pred.targets_public_get_entrypoint() {
+                                    return false;
+                                }
+                                let act = row.get("action").and_then(|v| v.as_str()).unwrap_or("step_up");
+                                let bt = backtest_gate.evaluate(&pred, act);
+                                bt.regular_internal_matches == 0
+                            });
+                        if ok {
+                            filtered.push(row);
+                        }
+                    }
+                    active_defense.load_active_cohorts(&Value::Array(filtered), current_unix_ts());
                 }
             }
             if let Some(raw_trust) = db.get_kv("earned_regular_v1") {
@@ -266,9 +284,10 @@ impl MtawafPipeline {
                                 let c_common = r[2].as_u64().unwrap_or(0);
                                 let bad_v = r[3].as_u64().unwrap_or(0);
                                 let c_rare = r.get(4).and_then(Value::as_u64).unwrap_or(0);
+                                let c_streak = r.get(5).and_then(Value::as_u64).unwrap_or(0);
                                 if !ip_v.is_empty() && !host_v.is_empty() && bad_v == 0 && (c_common >= 10 || c_rare >= 25) {
                                     let sh = earned_shard(&ip_v, &host_v);
-                                    earned_regular[sh].lock().put((ip_v, host_v), [c_common, bad_v, c_rare]);
+                                    earned_regular[sh].lock().put((ip_v, host_v), [c_common, bad_v, c_rare, c_streak]);
                                 }
                             }
                         }
@@ -410,21 +429,32 @@ impl MtawafPipeline {
         }
         let sh = earned_shard(&event.client_ip, &event.host);
         let key = (event.client_ip.clone(), event.host.to_ascii_lowercase());
+        let prior_clean = {
+            let er = self.earned_regular[sh].lock();
+            er.peek(&key).map_or(0, |r| r[0] + r[2])
+        };
         let attack_val = attack_signal.unwrap_or(0);
+        let is_recon_path = RECON_PROBE_PATH_RE.is_match(&event.path);
         let is_param_404 = event.status == 404
             && !event.extracted_resource_id.is_empty()
             && attack_val == 0
             && intended == DecisionTier::Allow
-            && (self.burst_tracker.has_route_creation(&event.client_ip, &event.route_template, event.ts)
+            && !is_recon_path
+            && (prior_clean >= 10
+                || self.burst_tracker.has_route_creation(&event.client_ip, &event.route_template, event.ts)
                 || self.capability_tracker.has_any_family_capability(event));
 
-        let is_bad = (matches!(event.status, 401 | 403 | 404 | 422) && !is_param_404)
-            || attack_val > 0
-            || intended != DecisionTier::Allow;
+        let is_hard_bad = attack_val > 0
+            || intended != DecisionTier::Allow
+            || matches!(event.status, 401 | 403)
+            || (event.status == 404 && is_recon_path);
+        let is_soft_bad = !is_hard_bad && !is_param_404 && matches!(event.status, 404 | 422);
+        let is_bad = is_hard_bad || is_soft_bad;
 
         if !is_bad && (200..300).contains(&event.status) {
             if !event.extracted_resource_id.is_empty()
                 && event.status != 201
+                && !is_opaque_high_entropy_id(&event.extracted_resource_id)
                 && !self.capability_tracker.has_granted_capability(event, &event.extracted_resource_id)
                 && self.burst_tracker.distinct_route_ids(&event.client_ip, &event.route_template, event.ts) >= 5
             {
@@ -435,27 +465,35 @@ impl MtawafPipeline {
         let is_rare = if !is_bad && (200..300).contains(&event.status) {
             let hm_arc = self.ueba_store.get_host_model(&event.host);
             let hm = hm_arc.read();
-            hm.n_events >= 200 && hm.route_surprisal(&event.method, &event.route_template) >= 7.0
+            hm.n_events >= 200
+                && !hm.is_established_route(&event.method, &event.route_template)
+                && hm.route_surprisal(&event.method, &event.route_template) >= 7.0
         } else {
             false
         };
 
         let mut er = self.earned_regular[sh].lock();
         if !er.contains(&key) {
-            er.put(key.clone(), [0, 0, 0]);
+            er.put(key.clone(), [0, 0, 0, 0]);
         }
         let rec = er.get_mut(&key).unwrap();
         if is_bad {
-            rec[1] += 1;
-            if rec[0] < 10 && rec[1] >= 2 {
+            rec[1] += if is_hard_bad { 3 } else { 1 };
+            rec[3] = 0;
+            if rec[0] < 10 && rec[2] < 25 && rec[1] >= 2 {
                 rec[0] = 0;
                 rec[2] = 0;
             }
         } else if (200..300).contains(&event.status) {
             if !is_rare {
                 rec[0] += 1;
-            } else if rec[1] == 0 {
+            } else {
                 rec[2] += 1;
+            }
+            rec[3] += 1;
+            if rec[1] > 0 && rec[3] >= 15 {
+                rec[1] -= 1;
+                rec[3] = 0;
             }
         }
     }
@@ -841,6 +879,14 @@ impl MtawafPipeline {
             hm.baseline_5xx_rate()
         };
 
+        let (ueba_score, ueba_reasons) = self.ueba_engine.score_response_exfil(event, true);
+        if !event.client_kind.is_trusted()
+            && ueba_reasons
+                .iter()
+                .any(|r| r.code.as_ref() == "AGENTIC_RECON_SEQUENCE_ML" && r.score >= 0.70)
+        {
+            attack_signal = Some(attack_signal.unwrap_or(0).max(ATTACK_HIT_SCORE));
+        }
         let (burst_score, burst_reasons) = self.burst_tracker.score_and_update(
             event,
             attack_signal,
@@ -848,7 +894,6 @@ impl MtawafPipeline {
             |ev, oid| self.capability_tracker.has_granted_capability(ev, oid),
             |ev| self.capability_tracker.has_any_family_capability(ev),
         );
-        let (ueba_score, ueba_reasons) = self.ueba_engine.score_response_exfil(event, true);
         let (hard_p, soft_p, proto_reasons) = {
             let hm = hm_arc.read();
             self.protocol_engine.score_response(event, &hm, had_env_dev)
@@ -949,6 +994,22 @@ impl MtawafPipeline {
         let _ = self.handle_cohort_observation(event, &hm_arc, true);
         self.update_earned_trust(event, DecisionTier::Block, Some(ATTACK_HIT_SCORE));
         self.upstream_blocked_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn observe_self_block(&self, event: &mut RequestEvent, status: i32) {
+        self.enrich_event(event);
+        event.status = status;
+        self.ueba_engine.record_blocked_probe(event, status);
+        let _ = self.burst_tracker.score_and_update(
+            event,
+            Some(ATTACK_HIT_SCORE),
+            0.0,
+            |ev, oid| self.capability_tracker.has_granted_capability(ev, oid),
+            |ev| self.capability_tracker.has_any_family_capability(ev),
+        );
+        let hm_arc = self.ueba_store.get_host_model(&event.host);
+        let _ = self.handle_cohort_observation(event, &hm_arc, true);
+        self.update_earned_trust(event, DecisionTier::Block, Some(ATTACK_HIT_SCORE));
     }
 
     pub fn observe_response_body(
@@ -1061,6 +1122,18 @@ impl MtawafPipeline {
         {
             attack_signal = 4;
         }
+        let was_blocked_hint = pre.payload_score >= base_cfg.block_score_threshold
+            || hard_p_req >= base_cfg.block_score_threshold;
+        let (ueba_score, ueba_reasons) =
+            self.ueba_engine
+                .score_and_update_with_block(event, true, false, was_blocked_hint);
+        if !event.client_kind.is_trusted()
+            && ueba_reasons
+                .iter()
+                .any(|r| r.code.as_ref() == "AGENTIC_RECON_SEQUENCE_ML" && r.score >= 0.70)
+        {
+            attack_signal = attack_signal.max(ATTACK_HIT_SCORE);
+        }
         let host_5xx_rate = hm_arc.read().baseline_5xx_rate();
         let (burst_score, burst_reasons) = self.burst_tracker.score_and_update(
             event,
@@ -1069,7 +1142,6 @@ impl MtawafPipeline {
             |ev, oid| self.capability_tracker.has_granted_capability(ev, oid),
             |ev| self.capability_tracker.has_any_family_capability(ev),
         );
-        let (ueba_score, ueba_reasons) = self.ueba_engine.score_and_update(event, true, false);
         let (hard_p_resp, soft_p_resp, proto_resp_reasons) = {
             let hm = hm_arc.read();
             self.protocol_engine.score_response(event, &hm, false)

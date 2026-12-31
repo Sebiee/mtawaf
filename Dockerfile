@@ -5,7 +5,7 @@ FROM rust:1.93-bookworm AS rust-builder
 WORKDIR /src/native/mtawaf-rs
 COPY native/mtawaf-rs/Cargo.toml native/mtawaf-rs/Cargo.lock native/mtawaf-rs/build.rs ./
 COPY native/mtawaf-rs/src/ ./src/
-COPY src/mtawaf/engines/capability_gbdt_v1.json /src/src/mtawaf/engines/capability_gbdt_v1.json
+COPY src/mtawaf/engines/capability_gbdt_v1.json src/mtawaf/engines/capability_gbdt_v2.json /src/src/mtawaf/engines/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/native/mtawaf-rs/target \
     apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev \
@@ -34,6 +34,7 @@ FROM python:3.12-slim AS assets
 
 ARG PAYLOAD_BUNDLE_URL=""
 ARG PAYLOAD_BUNDLE_SHA256=""
+ARG PAYLOAD_BUNDLE_NAME="payload_v14"
 ARG FETCH_GEOIP="0"
 
 RUN mkdir -p /models /geoip && python3 - <<'PY'
@@ -46,14 +47,17 @@ if url:
     assert not exp or hashlib.sha256(data).hexdigest() == exp, "sha256 mismatch"
     with open("/tmp/bundle.zip", "wb") as f:
         f.write(data)
-    os.makedirs("/models/payload_v5", exist_ok=True)
-    zipfile.ZipFile("/tmp/bundle.zip").extractall("/models/payload_v5")
+    name = os.environ.get("PAYLOAD_BUNDLE_NAME", "payload_v14")
+    os.makedirs(f"/models/{name}", exist_ok=True)
+    zipfile.ZipFile("/tmp/bundle.zip").extractall(f"/models/{name}")
     os.remove("/tmp/bundle.zip")
-    for alias in ("payload_v13", "current"):
+    # "current" is the stable path; "payload_v5" is the path configs used
+    # before 0.10.0 and stays until they move to "current".
+    for alias in ("current", "payload_v5"):
         dst = f"/models/{alias}"
         if os.path.lexists(dst):
             os.remove(dst)
-        os.symlink("payload_v5", dst)
+        os.symlink(name, dst)
 
 if os.environ.get("FETCH_GEOIP") == "1":
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -87,6 +91,8 @@ COPY --from=rust-builder /out/mtawaf-rs /usr/local/bin/mtawaf-rs
 COPY --from=rust-builder /out/libmtawaf_rs.so /usr/local/lib/libmtawaf_rs.so
 COPY --from=builder /opt/venv/lib/python*/site-packages/onnxruntime/capi/libonnxruntime.so* /usr/local/lib/
 COPY --from=assets --chown=10001:10001 /models /models
+COPY --chown=10001:10001 models/behavior_seq_v2 /models/behavior_seq_v2
+COPY --chown=10001:10001 models/request_graph_v2 /models/request_graph_v2
 COPY --from=assets --chown=10001:10001 /geoip /geoip
 COPY configs/example-ext-proc.yaml /etc/mtawaf/config.yaml
 RUN ver=$(ls /usr/local/lib/libonnxruntime.so.1.* 2>/dev/null | head -n 1 || true) \
@@ -115,6 +121,8 @@ RUN groupadd --gid 10001 mtawaf \
 COPY --from=rust-builder /out/mtawaf-rs /usr/local/bin/mtawaf-rs
 COPY --from=rust-builder /out/libmtawaf_rs.so /usr/local/lib/libmtawaf_rs.so
 COPY --from=assets --chown=10001:10001 /models /models
+COPY --chown=10001:10001 models/behavior_seq_v2 /models/behavior_seq_v2
+COPY --chown=10001:10001 models/request_graph_v2 /models/request_graph_v2
 COPY --from=assets --chown=10001:10001 /geoip /geoip
 COPY --from=builder /opt/venv /opt/venv
 RUN for f in /opt/venv/lib/python*/site-packages/onnxruntime/capi/libonnxruntime.so*; do \

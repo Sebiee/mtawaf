@@ -410,6 +410,7 @@ pub struct ExceptionRule {
     pub client_kinds: Vec<ClientKind>,
     pub actors: Vec<String>,
     pub reason_codes: Vec<String>,
+    pub attack_families: Vec<String>,
     pub action: String,
     pub expires_ts: Option<f64>,
     pub expires_raw: String,
@@ -457,6 +458,11 @@ impl ExceptionRule {
             .collect();
         let actors: Vec<String> = get_list("actors").into_iter().map(|s| s.to_ascii_lowercase()).collect();
         let reason_codes = get_list("reason_codes");
+        let attack_families: Vec<String> = get_list("attack_families")
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         let mut action = get_str("action").unwrap_or("suppress_reasons").to_ascii_lowercase();
         if !VALID_EXCEPTION_ACTIONS.contains(&action.as_str()) {
             if strict {
@@ -480,6 +486,7 @@ impl ExceptionRule {
             client_kinds,
             actors,
             reason_codes,
+            attack_families,
             action,
             expires_ts,
             expires_raw,
@@ -1364,6 +1371,7 @@ fn eval_tier_tree(
     ueba_score: f64,
     payload_score: f64,
     is_compound_ueba: bool,
+    is_corroborated_recon_ueba: bool,
     protocol_score: f64,
     soft_protocol_score: f64,
     capability_score: f64,
@@ -1434,6 +1442,8 @@ fn eval_tier_tree(
         }
     } else if burst_score >= cfg.throttle_score_threshold && burst_score >= exploit_max {
         (DecisionTier::Throttle, "burst_ge_throttle", "burst_abuse", burst_score, Some(cfg.throttle_score_threshold))
+    } else if is_corroborated_recon_ueba && ueba_score >= exploit_max {
+        (DecisionTier::Throttle, "ueba_recon_ge_throttle", "ueba", ueba_score, Some(cfg.throttle_score_threshold))
     } else if exploit_max >= cfg.throttle_score_threshold {
         (DecisionTier::Block, "exploit_ge_throttle", top_of(&exp_arr), exploit_max, Some(cfg.throttle_score_threshold))
     } else if behavioral_max >= cfg.step_up_score_threshold && (!cfg.allow_single_ueba_block || !is_compound_ueba) {
@@ -1482,6 +1492,14 @@ pub fn combine_decision(
     let is_compound_ueba = reasons
         .iter()
         .any(|r| matches!(r.code.as_ref(), "ACCOUNT_TAKEOVER_COMPOUND" | "WORKFLOW_EXFIL_COMPOUND"));
+    let is_corroborated_recon_ueba = reasons.iter().any(|r| {
+        r.code.as_ref() == "AGENTIC_RECON_SEQUENCE_ML"
+            && r.score >= cfg.throttle_score_threshold
+            && r.evidence
+                .get("corroborated_recon")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    });
 
     let (mut enforced, intended, rule, driver, value, thr, cap, before_cap, risk_score, scores, not_enforced_reason): (
         DecisionTier,
@@ -1505,6 +1523,7 @@ pub fn combine_decision(
             ueba_score,
             payload_score,
             is_compound_ueba,
+            is_corroborated_recon_ueba,
             protocol_score.max(waf_body_score),
             soft_protocol_score,
             capability_score,
@@ -1592,6 +1611,7 @@ pub fn combine_decision(
             ia.1,
             ia.2,
             is_compound_ueba && cm(K::Ueba) != M::Off,
+            is_corroborated_recon_ueba && cm(K::Ueba) != M::Off,
             ia.3,
             ia.4,
             ia.5,
@@ -1620,6 +1640,7 @@ pub fn combine_decision(
                 ea.1,
                 ea.2,
                 is_compound_ueba && cm(K::Ueba) == M::Enforce,
+                is_corroborated_recon_ueba && cm(K::Ueba) == M::Enforce,
                 ea.3,
                 ea.4,
                 ea.5,
@@ -1636,6 +1657,7 @@ pub fn combine_decision(
                     sa.1,
                     sa.2,
                     is_compound_ueba && matches!(cm(K::Ueba), M::Enforce | M::StepUp),
+                    is_corroborated_recon_ueba && matches!(cm(K::Ueba), M::Enforce | M::StepUp),
                     sa.3,
                     sa.4,
                     sa.5,
@@ -1727,10 +1749,27 @@ pub fn apply_exceptions(
         if !rule.matches(event, prev_route, event.ts) {
             continue;
         }
-        if !rule.reason_codes.is_empty()
-            && !cur_reasons
-                .iter()
-                .any(|r| rule.reason_codes.iter().any(|rc| rc == r.code.as_ref()))
+        let r_match = |r: &Reason| -> bool {
+            if !rule.reason_codes.is_empty()
+                && !rule.reason_codes.iter().any(|rc| rc == r.code.as_ref())
+            {
+                return false;
+            }
+            if !rule.attack_families.is_empty() {
+                let fam = r
+                    .evidence
+                    .get("attack_family")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if fam.is_empty() || !rule.attack_families.iter().any(|af| af == &fam) {
+                    return false;
+                }
+            }
+            true
+        };
+        if (!rule.reason_codes.is_empty() || !rule.attack_families.is_empty())
+            && !cur_reasons.iter().any(r_match)
         {
             continue;
         }
@@ -1742,10 +1781,7 @@ pub fn apply_exceptions(
             }
             let mut supp: Vec<String> = cur_reasons
                 .iter()
-                .filter(|r| {
-                    rule.reason_codes.is_empty()
-                        || rule.reason_codes.iter().any(|rc| rc == r.code.as_ref())
-                })
+                .filter(|r| r_match(r))
                 .map(|r| r.code.as_ref().to_string())
                 .collect();
             supp.sort_unstable();
@@ -1772,8 +1808,8 @@ pub fn apply_exceptions(
             enforced = resolve_enforced(cfg, intended);
             continue;
         }
-        if !rule.reason_codes.is_empty() {
-            cur_reasons.retain(|r| !rule.reason_codes.iter().any(|rc| rc == r.code.as_ref()));
+        if !rule.reason_codes.is_empty() || !rule.attack_families.is_empty() {
+            cur_reasons.retain(|r| !r_match(r));
         } else {
             cur_reasons.clear();
         }

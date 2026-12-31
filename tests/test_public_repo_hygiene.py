@@ -49,8 +49,15 @@ _SAFE_PUBLIC_IPS = {
 
 
 def _tracked_files() -> list[str]:
-    out = subprocess.check_output(["git", "-C", str(_REPO_ROOT), "ls-files"], text=True)
-    return [p for p in out.splitlines() if p and p not in _SKIP_FILES]
+    out = subprocess.check_output(
+        ["git", "-C", str(_REPO_ROOT), "ls-files", "--cached", "--others", "--exclude-standard"],
+        text=True,
+    )
+    return [
+        p
+        for p in out.splitlines()
+        if p and p not in _SKIP_FILES and not p.startswith("models/")
+    ]
 
 
 def test_no_local_home_paths_or_non_doc_ips_or_ch_domains() -> None:

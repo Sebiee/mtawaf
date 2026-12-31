@@ -319,6 +319,26 @@ pub extern "C" fn mtawaf_rs_observe_upstream_block(
 }
 
 #[no_mangle]
+pub extern "C" fn mtawaf_rs_observe_self_block(
+    handle: *mut MtawafHandle,
+    event_json: *const c_char,
+    status: c_int,
+) -> c_int {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(s) = cstr_to_str(event_json) else {
+        return -2;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(s) else {
+        return -3;
+    };
+    let mut ev = event_from_json_value(&v);
+    h.pipeline.observe_self_block(&mut ev, status as i32);
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn mtawaf_rs_checkpoint(handle: *mut MtawafHandle) -> c_int {
     let Some(h) = (unsafe { handle.as_ref() }) else {
         return -1;

@@ -6,7 +6,7 @@ on:
       tag:
         description: Image tag for mtawaf
         required: false
-        default: "0.9.1"
+        default: "0.10.0"
   push:
     tags:
       - "v*"
@@ -35,11 +35,11 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/v}"
           else
-            TAG="0.9.1"
+            TAG="0.10.0"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Build mtawaf runtime and slim-rust images with baked payload_v13 + GeoIP
+      - name: Build mtawaf runtime and slim-rust images with baked payload_v14 + GeoIP
         env:
           DOCKER_BUILDKIT: "1"
         run: |
@@ -48,8 +48,8 @@ jobs:
             --platform linux/amd64 \
             -t "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}" \
             -t ghcr.io/sebiee/mtawaf:latest \
-            --build-arg PAYLOAD_BUNDLE_URL=https://github.com/Sebiee/mtawaf/releases/download/payload-v13/mtawaf-payload-bundle.zip \
-            --build-arg PAYLOAD_BUNDLE_SHA256=5bc9a6ace06616e541ab650d172e5ec7a69754cca6bba261bd4d8273748658e4 \
+            --build-arg PAYLOAD_BUNDLE_URL=https://github.com/Sebiee/mtawaf/releases/download/payload-v14/mtawaf-payload-bundle.zip \
+            --build-arg PAYLOAD_BUNDLE_SHA256=e019d99302415180c66786f26f513cd3da4c1ccb5517bab292390eb190d9c0d9 \
             --build-arg FETCH_GEOIP=1 \
             .
           docker build \
@@ -58,31 +58,31 @@ jobs:
             --target slim-rust \
             -t "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}-slim" \
             -t ghcr.io/sebiee/mtawaf:slim \
-            --build-arg PAYLOAD_BUNDLE_URL=https://github.com/Sebiee/mtawaf/releases/download/payload-v13/mtawaf-payload-bundle.zip \
-            --build-arg PAYLOAD_BUNDLE_SHA256=5bc9a6ace06616e541ab650d172e5ec7a69754cca6bba261bd4d8273748658e4 \
+            --build-arg PAYLOAD_BUNDLE_URL=https://github.com/Sebiee/mtawaf/releases/download/payload-v14/mtawaf-payload-bundle.zip \
+            --build-arg PAYLOAD_BUNDLE_SHA256=e019d99302415180c66786f26f513cd3da4c1ccb5517bab292390eb190d9c0d9 \
             --build-arg FETCH_GEOIP=1 \
             .
 
       - name: Verify baked models and GeoIP inside images
         run: |
-          docker run --rm --entrypoint mtawaf-rs "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}" bench --iters 2000 --payload-model /models/payload_v5
-          docker run --rm --entrypoint mtawaf-rs "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}-slim" bench --iters 2000 --payload-model /models/payload_v5
+          docker run --rm --entrypoint mtawaf-rs "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}" bench --iters 2000 --payload-model /models/current
+          docker run --rm --entrypoint mtawaf-rs "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}-slim" bench --iters 2000 --payload-model /models/current
           docker run --rm -i --entrypoint python3 "ghcr.io/sebiee/mtawaf:${{ steps.meta.outputs.tag }}" - <<'PY'
           import os
           from mtawaf.engines.payload_ml import OnnxBytePayloadModel
           from mtawaf.geo import MaxMindGeoResolver
           from mtawaf.native_engine import NativeMtawafPipeline
-          for p in ('/models/payload_v5/manifest.json', '/models/payload_v5/payload_encoder.onnx', '/models/payload_v5/payload_verifier.onnx', '/models/payload_v13/manifest.json', '/geoip/city.mmdb', '/geoip/asn.mmdb'):
+          for p in ('/models/current/manifest.json', '/models/current/payload_encoder.onnx', '/models/current/payload_verifier.onnx', '/models/payload_v5/manifest.json', '/models/payload_v14/manifest.json', '/models/behavior_seq_v2/behavior_seq.onnx', '/models/request_graph_v2/request_graph.onnx', '/geoip/city.mmdb', '/geoip/asn.mmdb'):
               assert os.path.isfile(p), f'missing {p}'
               print(p, os.path.getsize(p))
-          pm = OnnxBytePayloadModel('/models/payload_v5', verify_sha256=True)
+          pm = OnnxBytePayloadModel('/models/current', verify_sha256=True)
           assert pm.verifier_sess is not None, 'Stage 2 verifier failed to load'
-          assert abs(pm.alert_threshold - 0.94079) < 1e-4 and abs(pm.block_threshold - 0.98718) < 1e-4, (pm.alert_threshold, pm.block_threshold)
-          print('payload_ml v13 thresholds:', pm.alert_threshold, pm.block_threshold)
+          assert abs(pm.alert_threshold - 0.82922) < 1e-4 and abs(pm.block_threshold - 0.9916) < 1e-4, (pm.alert_threshold, pm.block_threshold)
+          print('payload_ml v14 thresholds:', pm.alert_threshold, pm.block_threshold)
           res = MaxMindGeoResolver('/geoip/city.mmdb', '/geoip/asn.mmdb')
           assert res.is_loaded, 'MaxMindGeoResolver failed to load'
           res.close()
-          cfg = {'state_db_path': ':memory:', 'body_limits': {'mode': 'reject'}, 'payload_ml': {'enabled': True, 'onnx_model_path': '/models/payload_v5'}, 'policy': {'preset': 'balanced'}}
+          cfg = {'state_db_path': ':memory:', 'body_limits': {'mode': 'reject'}, 'payload_ml': {'enabled': True, 'onnx_model_path': '/models/current'}, 'policy': {'preset': 'balanced'}}
           r2s_body = '{"then":"$1:__proto__:then","status":"resolved_model","reason":-1,"value":"{\\"then\\":\\"$B0\\"}"}'
           consent_cookie = 'consent_prefs={"categories":["necessary"],"revision":0,"rfc_cookie":false,"consent_date":"2026-01-15T12:00:00.000Z"}'
           with NativeMtawafPipeline(cfg) as rs:
@@ -96,7 +96,7 @@ jobs:
               assert d_ok['tier'] == 'allow', d_ok
               d_big = rs.evaluate_request({'ts': 5.0, 'client_ip': '198.51.100.5', 'method': 'POST', 'host': 'app.example', 'path': '/upload', 'headers': {'host': 'app.example', 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'Mozilla/5.0'}, 'body': 'a=' + 'x' * (200 * 1024)})
               assert d_big['tier'] == 'block', d_big
-          print('image with payload_v13 verified OK')
+          print('image with payload_v14 verified OK')
           PY
 
       - name: Push mtawaf images to GHCR

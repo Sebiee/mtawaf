@@ -19,7 +19,7 @@ from mtawaf.engines.payload_ml import _UNSET as _PAYLOAD_MODEL_UNSET, PayloadMlE
 from mtawaf.engines.protocol import ProtocolEnvelopeEngine
 from mtawaf.engines.ueba import UebaEngine, UebaStore
 from mtawaf.geo import DEFAULT_VPN_DC_ASNS, GeoResolver, MaxMindGeoResolver, StaticGeoResolver
-from mtawaf.normalizer import decompress_bounded, extract_bearer_principal, is_static_asset, normalize_route
+from mtawaf.normalizer import decompress_bounded, extract_bearer_principal, is_opaque_high_entropy_id, is_static_asset, normalize_route
 from mtawaf.policy import PolicyConfig, apply_exceptions, combine_decision, reason_capability_key
 from mtawaf.schema import Decision, DecisionTier, Reason, RequestEvent
 from mtawaf.summarizer import AsyncCampaignSummarizer, CampaignBrief
@@ -84,7 +84,20 @@ class MtawafPipeline:
             raw_cohorts = self.ueba_engine.store.get_kv("cohort_mitigations_v1")
             if raw_cohorts:
                 try:
-                    self.active_defense.load_active_cohorts(json.loads(raw_cohorts))
+                    valid_rows = []
+                    for row in json.loads(raw_cohorts) or ():
+                        if not isinstance(row, dict) or "predicate" not in row:
+                            continue
+                        from mtawaf.backtest import TrafficPredicate
+
+                        pred = TrafficPredicate.from_dict(row["predicate"])
+                        if pred.targets_public_get_entrypoint():
+                            continue
+                        bt = self.backtest_gate.evaluate(pred, desired_action=str(row.get("action", "step_up")))
+                        if bt.regular_internal_matches > 0:
+                            continue
+                        valid_rows.append(row)
+                    self.active_defense.load_active_cohorts(valid_rows)
                 except Exception:
                     pass
             raw_trust = self.ueba_engine.store.get_kv("earned_regular_v1")
@@ -95,8 +108,9 @@ class MtawafPipeline:
                         if isinstance(row, list) and len(row) >= 4:
                             ip_v, host_v, c_common, bad_v = str(row[0]), str(row[1]).lower(), int(row[2]), int(row[3])
                             c_rare = int(row[4]) if len(row) >= 5 else 0
+                            c_streak = int(row[5]) if len(row) >= 6 else 0
                             if ip_v and host_v and bad_v == 0 and (c_common >= 10 or c_rare >= 25):
-                                self._earned_regular[(ip_v, host_v)] = [c_common, bad_v, c_rare]
+                                self._earned_regular[(ip_v, host_v)] = [c_common, bad_v, c_rare, c_streak]
                 except Exception:
                     pass
 
@@ -158,42 +172,65 @@ class MtawafPipeline:
         if rec is None:
             if len(self._earned_regular) >= 50_000:
                 self._earned_regular.popitem(last=False)
-            rec = [0, 0, 0]
+            rec = [0, 0, 0, 0]
             self._earned_regular[k] = rec
         else:
-            if len(rec) < 3:
+            while len(rec) < 4:
                 rec.append(0)
             self._earned_regular.move_to_end(k)
 
         attack_val = int(attack_signal or 0)
+        prior_clean = rec[0] + rec[2]
+        is_recon_path = bool(_RECON_PROBE_PATH_RE.search(event.path))
         is_param_404 = (
             event.status == 404
             and bool(event.extracted_resource_id)
             and attack_val == 0
             and intended == DecisionTier.ALLOW
+            and not is_recon_path
             and (
-                self.burst_tracker.has_route_creation(event.client_ip, event.route_template, event.ts)
+                prior_clean >= 10
+                or self.burst_tracker.has_route_creation(event.client_ip, event.route_template, event.ts)
                 or self.capability_tracker.has_any_family_capability(event)
             )
         )
-        if (event.status in (401, 403, 404, 422) and not is_param_404) or attack_val > 0 or intended != DecisionTier.ALLOW:
-            rec[1] += 1
-            if rec[0] < 10 and rec[1] >= 2:
+        is_hard_bad = (
+            attack_val > 0
+            or intended != DecisionTier.ALLOW
+            or event.status in (401, 403)
+            or (event.status == 404 and is_recon_path)
+        )
+        is_soft_bad = (not is_hard_bad) and (not is_param_404) and event.status in (404, 422)
+
+        if is_hard_bad or is_soft_bad:
+            rec[1] += 3 if is_hard_bad else 1
+            rec[3] = 0
+            if rec[0] < 10 and rec[2] < 25 and rec[1] >= 2:
                 rec[0] = 0
                 rec[2] = 0
         elif 200 <= event.status < 300:
             if (
                 event.extracted_resource_id
                 and event.status != 201
+                and not is_opaque_high_entropy_id(event.extracted_resource_id)
                 and not self.capability_tracker.has_granted_capability(event, event.extracted_resource_id)
                 and self.burst_tracker.distinct_route_ids(event.client_ip, event.route_template, event.ts) >= 5
             ):
                 return
             hm = self.ueba_engine.store.get_host_model(event.host)
-            if hm.n_events < 200 or hm.route_surprisal(event.method, event.route_template) < 7.0:
+            is_rare = (
+                hm.n_events >= 200
+                and not hm.is_established_route(event.method, event.route_template)
+                and hm.route_surprisal(event.method, event.route_template) >= 7.0
+            )
+            if not is_rare:
                 rec[0] += 1
-            elif rec[1] == 0:
+            else:
                 rec[2] += 1
+            rec[3] += 1
+            if rec[1] > 0 and rec[3] >= 15:
+                rec[1] -= 1
+                rec[3] = 0
 
     def calibrate_benign(self, events: list[RequestEvent]) -> None:
         """Fit per-route baselines (including ID cardinality) & UEBA baselines on clean shadow traffic."""
@@ -564,12 +601,16 @@ class MtawafPipeline:
             host_model.observe_envelope(event.method, event.route_template, event.headers, len(event.body))
         self.ueba_engine.store.mark_host_dirty(event.host)
 
+        ueba_score, ueba_reasons = self.ueba_engine.score_response_exfil(event, persist=True)
+        if event.client_kind not in ("internal", "regular") and any(
+            r.code == "AGENTIC_RECON_SEQUENCE_ML" and r.score >= 0.70 for r in ueba_reasons
+        ):
+            attack_signal = max(attack_signal or 0, ATTACK_HIT_SCORE)
         burst_score, burst_reasons = self.burst_tracker.score_and_update(
             event,
             attack_score=attack_signal or 0,
             host_5xx_rate=host_model.baseline_5xx_rate(),
         )
-        ueba_score, ueba_reasons = self.ueba_engine.score_response_exfil(event, persist=True)
         hard_p, soft_p, proto_reasons = self.protocol_engine.score_response(
             event,
             host_model,
@@ -660,6 +701,16 @@ class MtawafPipeline:
         self._handle_cohort_observation(event, host_model=host_model, had_bad_signal=True)
         self._update_earned_trust(event, DecisionTier.BLOCK, attack_signal=ATTACK_HIT_SCORE)
         self.upstream_blocked_total += 1
+
+    def observe_self_block(self, event: RequestEvent, status: int = 403) -> None:
+        """Persist an immediate self-blocked request so follow-up recon steps see it."""
+        self._enrich_event(event)
+        event.status = int(status)
+        self.ueba_engine.record_blocked_probe(event, status)
+        self.burst_tracker.score_and_update(event, attack_score=ATTACK_HIT_SCORE)
+        host_model = self.ueba_engine.store.get_host_model(event.host)
+        self._handle_cohort_observation(event, host_model=host_model, had_bad_signal=True)
+        self._update_earned_trust(event, DecisionTier.BLOCK, attack_signal=ATTACK_HIT_SCORE)
 
     def observe_response_body(
         self,
@@ -783,12 +834,24 @@ class MtawafPipeline:
             and _RECON_PROBE_PATH_RE.search(event.path)
         ):
             attack_signal = 4
+        was_blocked_hint = bool(
+            payload_score >= self.cfg.block_score_threshold
+            or hard_p_req >= self.cfg.block_score_threshold
+        )
+        ueba_score, ueba_reasons = self.ueba_engine.score_and_update(
+            event,
+            persist=True,
+            was_blocked_hint=was_blocked_hint,
+        )
+        if event.client_kind not in ("internal", "regular") and any(
+            r.code == "AGENTIC_RECON_SEQUENCE_ML" and r.score >= 0.70 for r in ueba_reasons
+        ):
+            attack_signal = max(attack_signal, ATTACK_HIT_SCORE)
         burst_score, burst_reasons = self.burst_tracker.score_and_update(
             event,
             attack_score=attack_signal,
             host_5xx_rate=host_model.baseline_5xx_rate(),
         )
-        ueba_score, ueba_reasons = self.ueba_engine.score_and_update(event, persist=True)
         hard_p_resp, soft_p_resp, proto_resp_reasons = self.protocol_engine.score_response(
             event,
             host_model,

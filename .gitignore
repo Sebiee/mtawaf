@@ -11,12 +11,16 @@ build/
 *.sqlite3
 *.db
 *.onnx
+!models/behavior_seq_v2/*.onnx
+!models/request_graph_v2/*.onnx
 *.onnx.data
 *.mmdb
 *.so
 data/geoip/
 data/benchmarks/
-models/
+models/*
+!models/behavior_seq_v2/
+!models/request_graph_v2/
 artifacts/
 findings*.jsonl
 .DS_Store

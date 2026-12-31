@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use url::Url;
 
 const NUM_HOST_SHARDS: usize = 32;
-const EMBEDDED_BOLA_GBDT: &str = include_str!("../../../src/mtawaf/engines/capability_gbdt_v1.json");
+const EMBEDDED_BOLA_GBDT: &str = include_str!("../../../src/mtawaf/engines/capability_gbdt_v2.json");
 
 #[inline]
 fn host_shard(host: &str) -> usize {
@@ -222,6 +222,7 @@ struct SlotExtraction {
     obj_id: String,
     is_leaf: bool,
     is_query: bool,
+    is_terminal: bool,
 }
 
 struct SlotStats {
@@ -900,14 +901,14 @@ impl HostCapShard {
         if !self.tclient_opaques.contains(tclient) {
             self.tclient_opaques.put(
                 tclient.to_string(),
-                LruCache::with_hasher(NonZeroUsize::new(4).unwrap(), RandomState::new()),
+                LruCache::with_hasher(NonZeroUsize::new(64).unwrap(), RandomState::new()),
             );
         }
         let ops = self.tclient_opaques.get_mut(tclient).unwrap();
         ops.put(raw_bp.to_string(), ());
         if ops.len() >= 2 {
             let opq_list: Vec<String> = ops.iter().map(|(k, _)| k.clone()).collect();
-            if self.ephemeral_clients.len() < 8 {
+            if self.ephemeral_clients.len() < 512 {
                 self.ephemeral_clients.insert(tclient.to_string());
             }
             let eph_subj = ephemeral_subject(host, tclient);
@@ -1034,6 +1035,7 @@ impl HostCapShard {
                         obj_id: cleaned,
                         is_leaf: Some(idx) == last_dyn_idx,
                         is_query: false,
+                        is_terminal: idx + 1 == path_segs.len(),
                     });
                 }
             }
@@ -1063,6 +1065,7 @@ impl HostCapShard {
                         obj_id: c,
                         is_leaf: true,
                         is_query: true,
+                        is_terminal: true,
                     });
                 }
             }
@@ -1126,7 +1129,7 @@ impl CapabilityTracker {
             .and_then(|m| m.get(serde_yaml::Value::String("gbdt_model_path".into())))
             .and_then(serde_yaml::Value::as_str)
             .map(String::from);
-        let gbdt_booster = if scorer == "gbdt" {
+        let gbdt_booster = if scorer == "gbdt" || scorer == "hybrid" {
             if let Some(ref p) = gbdt_path {
                 GbdtBooster::load_file(Path::new(p)).ok()
             } else {
@@ -1213,7 +1216,16 @@ impl CapabilityTracker {
             f4 * (1.0 - 0.65 * f5)
         };
         let p_private_slot = f8 * slot_prior * (0.50 + 0.50 * f6.max(f2).max(f1).max(f7));
-        (f0 * p_owner * p_private_slot, self.bola_posterior_threshold)
+        let p_bayes = f0 * p_owner * p_private_slot;
+        if self.scorer == "hybrid" {
+            if let Some(ref b) = self.gbdt_booster {
+                let p_gbdt = b.predict_one(feats);
+                let r_b = (p_bayes / self.bola_posterior_threshold.max(1e-6)).max(0.0);
+                let r_g = (p_gbdt / self.gbdt_threshold.max(1e-6)).max(0.0);
+                return ((0.50 * (r_b * r_g).sqrt()).min(1.0), 0.50);
+            }
+        }
+        (p_bayes, self.bola_posterior_threshold)
     }
 
     pub fn has_any_family_capability(&self, event: &RequestEvent) -> bool {
@@ -1328,7 +1340,8 @@ impl CapabilityTracker {
         let wk = Self::window_key(event, &subject);
         let has_leaf_or_query = slots.iter().any(|s| s.is_leaf || s.is_query);
 
-        for slot in &slots {
+        let meth_up = event.method.to_ascii_uppercase();
+        for (slot_idx, slot) in slots.iter().enumerate() {
             let family = &slot.family;
             let obj_id = &slot.obj_id;
             {
@@ -1365,6 +1378,32 @@ impl CapabilityTracker {
                 }
             }
 
+            let mut has_parent_scope = false;
+            if !subject.is_empty() && slot_idx > 0 {
+                for pslot in &slots[..slot_idx] {
+                    let p_pfx = format!("{}/", pslot.family.trim_end_matches('/'));
+                    if pslot.family != *family && family.starts_with(&p_pfx) {
+                        if sh.has_same_principal_cap(&subject, &pslot.family, &pslot.obj_id, &tclient) {
+                            has_parent_scope = true;
+                            break;
+                        }
+                        let raw_match = sh
+                            .stats
+                            .peek(&pslot.family)
+                            .and_then(|pst| pst.raw_2xx_principals.peek(&pslot.obj_id))
+                            .map_or(false, |praw| {
+                                praw.iter().any(|s| sh.is_same_principal(&subject, s, &tclient, &host))
+                            });
+                        if raw_match {
+                            has_parent_scope = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let is_subcollection_post = meth_up == "POST" && !slot.is_terminal && !slot.is_query;
+
             let (excl_post, shared_rate, diversity, leaf_ratio) = sh.slot_stats_features(family, slot.is_leaf);
             let has_flow = sh.families_with_flows.contains(family);
             let privacy_post = sh.privacy_posterior(
@@ -1376,11 +1415,16 @@ impl CapabilityTracker {
                 self.min_route_exclusivity,
             );
 
+            let eff_shared_thr = if is_subcollection_post && has_parent_scope {
+                self.shared_owner_threshold.saturating_sub(1).max(2)
+            } else {
+                self.shared_owner_threshold
+            };
             let obj_shared = sh
                 .stats
                 .peek(family)
                 .and_then(|st| st.raw_2xx_principals.peek(obj_id))
-                .map_or(false, |s| s.len() >= self.shared_owner_threshold);
+                .map_or(false, |s| s.len() >= eff_shared_thr);
 
             let (owners_len, other_owners_len) = if let Some(owners) = sh.id_owners.peek(&(family.clone(), obj_id.clone())) {
                 let others = owners
@@ -1423,17 +1467,28 @@ impl CapabilityTracker {
             } else {
                 self.bola_posterior_threshold
             };
+            let mut prior_err_pre = 0usize;
             if has_owner_candidate {
                 let existing_victims = sh.cross_owner_victims.peek(&wk).map_or(0, |s| s.len());
                 let cutoff_pre = now - self.unseen_enum_window_sec;
-                let prior_err_pre = sh
+                prior_err_pre = sh
                     .error_window
                     .peek(&(wk.clone(), family.clone()))
                     .map_or(0, |dq| dq.iter().filter(|e| e.0 >= cutoff_pre).count());
-                let target_write = if is_write {
-                    if slot.is_leaf { 1.0 } else { 0.25 }
-                } else {
+                let target_write = if !is_write {
                     0.0
+                } else if is_subcollection_post {
+                    if has_parent_scope {
+                        0.15
+                    } else if slot.is_leaf {
+                        0.55
+                    } else {
+                        0.25
+                    }
+                } else if slot.is_leaf {
+                    1.0
+                } else {
+                    0.25
                 };
                 let feats = [
                     principal_stability,
@@ -1455,15 +1510,36 @@ impl CapabilityTracker {
             }
 
             if has_owner_candidate && p_bola >= thr {
+                let collab_subpost = is_subcollection_post && has_parent_scope && prior_err_pre == 0;
+                let existing_v = sh.cross_owner_victims.peek(&wk).map_or(0, |s| s.len());
+                if collab_subpost && existing_v == 0 {
+                    sh.record_slot_owner_2xx(
+                        family,
+                        obj_id,
+                        &subject,
+                        false,
+                        &tclient,
+                        &host,
+                        self.max_ids_per_route,
+                        self.shared_owner_threshold,
+                    );
+                    continue;
+                }
                 if !sh.cross_owner_victims.contains(&wk) {
                     sh.cross_owner_victims.put(wk.clone(), AHashSet::new());
                 }
                 let victims = sh.cross_owner_victims.get_mut(&wk).unwrap();
                 victims.insert((family.clone(), obj_id.clone()));
                 let v_len = victims.len();
+                let v_disp = v_len.max(1);
 
                 self.bola_detections_total.fetch_add(1, Ordering::Relaxed);
-                let (sc, code) = if (is_write && (slot.is_leaf || p_bola >= 0.72)) || v_len >= 2 {
+                let direct_write_block = is_write
+                    && !(is_subcollection_post && prior_err_pre == 0)
+                    && ((slot.is_leaf && slot.is_terminal)
+                        || matches!(meth_up.as_str(), "PUT" | "PATCH" | "DELETE")
+                        || p_bola >= 0.72);
+                let (sc, code) = if direct_write_block || v_len >= 2 {
                     (if is_write { 0.90 } else { 0.88 }, "CAPABILITY_CROSS_OWNER_BOLA")
                 } else {
                     (0.42, "CAPABILITY_CROSS_OWNER_BOLA_SINGLE")
@@ -1480,9 +1556,10 @@ impl CapabilityTracker {
                 ev.insert("object_id".into(), Value::from(obj_id.clone()));
                 ev.insert("write".into(), Value::from(is_write));
                 ev.insert("is_leaf".into(), Value::from(slot.is_leaf));
+                ev.insert("is_terminal".into(), Value::from(slot.is_terminal));
                 ev.insert("route".into(), Value::from(route_lbl));
                 ev.insert("other_owners".into(), Value::from(other_owners_len as u64));
-                ev.insert("victims".into(), Value::from(v_len as u64));
+                ev.insert("victims".into(), Value::from(v_disp as u64));
                 ev.insert("privacy".into(), Value::from(round_n(privacy_post, 3)));
                 ev.insert("exclusivity".into(), Value::from(round_n(excl_post, 3)));
                 ev.insert("shared_rate".into(), Value::from(round_n(shared_rate, 3)));
@@ -1497,7 +1574,7 @@ impl CapabilityTracker {
                     code,
                     sc,
                     format!(
-                        "Unauthorized {} to object {obj_id} on {route_lbl} (p_bola={p_bola:.2}, scorer={}, victims={v_len}, privacy={privacy_post:.2}, excl={excl_post:.2})",
+                        "Unauthorized {} to object {obj_id} on {route_lbl} (p_bola={p_bola:.2}, scorer={}, victims={v_disp}, privacy={privacy_post:.2}, excl={excl_post:.2})",
                         if is_write { "write" } else { "access" },
                         self.scorer
                     ),
@@ -1843,7 +1920,8 @@ impl CapabilityTracker {
         let wk = Self::window_key(event, &subject);
 
         if !is_static_ext {
-            for slot in &slots {
+            let is_post = event.method.eq_ignore_ascii_case("POST");
+            for (slot_idx, slot) in slots.iter().enumerate() {
                 sh.record_slot_owner_2xx(
                     &slot.family,
                     &slot.obj_id,
@@ -1854,6 +1932,64 @@ impl CapabilityTracker {
                     self.max_ids_per_route,
                     self.shared_owner_threshold,
                 );
+                if (200..300).contains(&status)
+                    && is_post
+                    && !slot.is_terminal
+                    && !slot.is_query
+                    && slot_idx > 0
+                {
+                    let stable_cur: Vec<String> = sh
+                        .stats
+                        .peek(&slot.family)
+                        .and_then(|st| st.raw_2xx_principals.peek(&slot.obj_id))
+                        .map(|s| {
+                            s.iter()
+                                .filter(|sub| !is_opaque_subject(sub))
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if stable_cur.len() >= 2 {
+                        let mut has_par = false;
+                        for pslot in &slots[..slot_idx] {
+                            let p_pfx = format!("{}/", pslot.family.trim_end_matches('/'));
+                            if pslot.family != slot.family && slot.family.starts_with(&p_pfx) {
+                                let par_ok = sh
+                                    .stats
+                                    .peek(&pslot.family)
+                                    .and_then(|pst| pst.raw_2xx_principals.peek(&pslot.obj_id))
+                                    .map_or(false, |praw| {
+                                        let stable_par_cnt =
+                                            praw.iter().filter(|sub| !is_opaque_subject(sub)).count();
+                                        stable_par_cnt >= 2
+                                            && praw.iter().any(|s| {
+                                                !is_opaque_subject(s)
+                                                    && sh.is_same_principal(&subject, s, &tclient, &host)
+                                            })
+                                    });
+                                if par_ok {
+                                    has_par = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if has_par {
+                            let ok = (slot.family.clone(), slot.obj_id.clone());
+                            if !sh.id_owners.contains(&ok) {
+                                sh.id_owners.put(ok.clone(), AHashSet::new());
+                            }
+                            let owners = sh.id_owners.get_mut(&ok).unwrap();
+                            for s in stable_cur {
+                                if owners.len() < 4 {
+                                    owners.insert(s);
+                                }
+                            }
+                            if let Some(vset) = sh.cross_owner_victims.get_mut(&wk) {
+                                vset.remove(&(slot.family.clone(), slot.obj_id.clone()));
+                            }
+                        }
+                    }
+                }
             }
             for slot in &target_slots {
                 let same_or_none = sh
@@ -1880,14 +2016,15 @@ impl CapabilityTracker {
                     continue;
                 }
                 if status == 201 || id_entropy_bits(&slot.obj_id) >= 96.0 {
-                    let same_or_none = sh
+                    let allow_grant = sh
                         .id_owners
                         .peek(&(slot.family.clone(), slot.obj_id.clone()))
                         .map_or(true, |owners| {
                             owners.is_empty()
-                                || owners.iter().any(|o| sh.is_same_principal(&subject, o, &tclient, &host))
+                                || (slot.is_terminal
+                                    && owners.iter().any(|o| sh.is_same_principal(&subject, o, &tclient, &host)))
                         });
-                    if same_or_none {
+                    if allow_grant {
                         if sh.grant_capability(
                             &subject,
                             &slot.family,

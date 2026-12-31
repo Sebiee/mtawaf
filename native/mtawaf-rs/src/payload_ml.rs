@@ -47,7 +47,7 @@ static UA_EXPLOIT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 static MUST_INSPECT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:(?:php|gopher|dict|ldap|ldaps|rmi|file|phar|jar|netdoc|expect|iiop|corba)://|data:(?:text/html|image/svg)|169\.254\.\d{1,3}\.\d{1,3}|169\.254\.170\.2|168\.63\.129\.16|100\.100\.100\.200|192\.0\.0\.192|2852039166|0xa9fea9fe|0251\.0376|a9fe:a9fe|metadata\.google\.internal|metadata\.azure|fd00:ec2::254|://(?:127\.|localhost\b|0\.0\.0\.0|\[::1?\]|0x7f|017700000001|2130706433|localtest\.me)|(?:nip|sslip|xip)\.io\b|^(?:rO0AB|AAEAAAD/////|aced0005)|powershell|encodedcommand|objectdataprovider|scriptenginemanager|java\.lang:|--(?:upload-pack|receive-pack|exec|config|git-dir|work-tree|no-index|proxy-header|post-file|interactive|inspect|eval)\b|(?:^|\s)-[ce]\s+(?:/|exec|eval)|(?:^|[/\\])(?:etc|proc|var|root|boot|windows|winnt|inetpub|web-inf|meta-inf)[/\\]|(?:^|[/\\])\.(?:env|git|svn|hg|aws|ssh|kube|docker|htaccess|htpasswd|netrc|pgpass)\b|(?:wp-config\.php|docker-compose\.ya?ml|sftp-config\.json|appsettings\.json|web\.config)|\.(?:bak|old|orig|save|swp)\b|(?:file|php|jar|zip|phar|expect|netdoc|gopher|dict|ldap|ldaps|rmi):/)")
+    Regex::new(r#"(?i)(?:(?:php|gopher|dict|ldap|ldaps|rmi|file|phar|jar|netdoc|expect|iiop|corba)://|data:(?:text/html|image/svg)|169\.254\.\d{1,3}\.\d{1,3}|169\.254\.170\.2|168\.63\.129\.16|100\.100\.100\.200|192\.0\.0\.192|2852039166|0xa9fea9fe|0251\.0376|a9fe:a9fe|metadata\.google\.internal|metadata\.azure|fd00:ec2::254|://(?:127\.|localhost\b|0\.0\.0\.0|\[::1?\]|0x7f|017700000001|2130706433|localtest\.me)|(?:nip|sslip|xip)\.io\b|^(?:rO0AB|AAEAAAD/////|aced0005)|powershell|encodedcommand|objectdataprovider|scriptenginemanager|java\.lang:|--(?:upload-pack|receive-pack|exec|config|git-dir|work-tree|no-index|proxy-header|post-file|interactive|inspect|eval)\b|(?:^|\s)-[ce]\s+(?:/|exec|eval)|(?:^|[/\\])(?:etc|proc|var|root|boot|usr|opt|home|tmp|dev|sys|srv|mnt|windows|winnt|system32|syswow64|inetpub|web-inf|meta-inf)[/\\]|(?:^|[/\\])(?:passwd|shadow|gshadow|sudoers|fstab|crontab|win\.ini|system\.ini|boot\.ini|ntuser\.dat|id_rsa|id_dsa|id_ecdsa|id_ed25519|authorized_keys|known_hosts|httpd\.conf|nginx\.conf|my\.cnf|php\.ini|tomcat-users\.xml|application\.properties|database\.ya?ml)(?:$|[.?#;/\\])|\.(?:ini|conf|cfg|cnf|pem|key|p12|pfx|jks|kdbx|sqlite3?|htpasswd|htaccess)(?:$|[?#;\s])|(?:^|[=\s"'])(?:[A-Za-z]:[/\\]|\\\\[A-Za-z0-9._-]+\\|//[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/|https?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/)|(?:^|[/\\])\.(?:env|git|svn|hg|aws|ssh|kube|docker|htaccess|htpasswd|netrc|pgpass)\b|(?:wp-config\.php|docker-compose\.ya?ml|sftp-config\.json|appsettings\.json|web\.config)|\.(?:bak|old|orig|save|swp)\b|(?:file|php|jar|zip|phar|expect|netdoc|gopher|dict|ldap|ldaps|rmi):/)"#)
         .unwrap()
 });
 static SUSPECT_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -58,8 +58,37 @@ static PURE_WORD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,64}$").unwrap());
 static SAFE_NO_SCHEME_PATH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._/-]{1,64}$").unwrap());
-static BASE64_TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/=._:-]{1,1024}$").unwrap());
+static JWT_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$").unwrap()
+});
+static HEX_SIG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:sha(?:1|256|384|512)=|v\d+=)?[0-9a-fA-F]{16,256}$").unwrap()
+});
+static URN_OR_OPAQUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:urn:[A-Za-z0-9_.:-]{4,256}|[A-Za-z0-9_.-]{1,512})$").unwrap()
+});
+static TRUE_B64_STD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/]{18,}={0,2}$").unwrap());
+static TRUE_B64_URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{20,}={0,2}$").unwrap());
+
+fn is_opaque_auth_or_b64_token(tok: &str) -> bool {
+    if tok.is_empty() || tok.len() > 1024 {
+        return false;
+    }
+    if JWT_TOKEN_RE.is_match(tok) || HEX_SIG_RE.is_match(tok) || URN_OR_OPAQUE_RE.is_match(tok) {
+        return true;
+    }
+    if (20..=1024).contains(&tok.len()) && !tok.starts_with('/') && !tok.contains("//") {
+        if TRUE_B64_STD_RE.is_match(tok) || TRUE_B64_URL_RE.is_match(tok) {
+            let has_up = tok.bytes().any(|b| b.is_ascii_uppercase());
+            let has_lo = tok.bytes().any(|b| b.is_ascii_lowercase());
+            let has_dig = tok.bytes().any(|b| b.is_ascii_digit());
+            return has_up && has_lo && has_dig;
+        }
+    }
+    false
+}
 static MULTIWORD_SQL_KW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:select|union|sleep|pg_sleep|waitfor|benchmark|case\s+when|where|from|having|order\s+by|and|or|xor|rlike|regexp|div|drop|delete|insert|update|alter|create|truncate|grant|revoke|exec|execute|declare|into\s+(?:outfile|dumpfile))\b")
         .unwrap()
@@ -132,6 +161,111 @@ pub fn bundle_file_signature(onnx_path: &str) -> String {
     format!("dir:{}|{}", p.display(), entries.join("|"))
 }
 
+const GRAPH_MAX_BYTES: usize = 384;
+const GRAPH_MAX_LEAVES: usize = 8;
+const GRAPH_MAX_LEAF_BYTES: usize = 60;
+
+static STRONG_SPLIT_KW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:union|select|sleep|pg_sleep|waitfor|script|javascript|onerror|onload|onfocus|ontoggle|jndi|ldap|rmi|gopher|php|python3?|bash|sh|cmd\.exe|powershell|curl|wget|nc)\b")
+        .unwrap()
+});
+
+#[inline]
+fn is_graph_zone_allowed(zone: &str) -> bool {
+    zone.starts_with("ARGS_GET:")
+        || zone.starts_with("ARGS_POST:")
+        || zone.starts_with("MULTIPART:")
+        || zone.starts_with("body:")
+        || zone.starts_with("BODY_JSON:")
+        || zone.starts_with("JSON_KEY:")
+}
+
+#[inline]
+fn carrier_byte_for_zone(zone: &str, zone_counts: &HashMap<&str, usize>) -> u8 {
+    if zone.starts_with("ARGS_GET:") {
+        b'Q'
+    } else if zone.starts_with("ARGS_POST:") || zone.starts_with("MULTIPART:") {
+        b'F'
+    } else if zone.starts_with("body:") {
+        if zone_counts.get(zone).copied().unwrap_or(0) >= 2 { b'A' } else { b'J' }
+    } else if zone.starts_with("BODY_JSON:") {
+        if zone.contains('[') { b'A' } else { b'J' }
+    } else if zone.starts_with("JSON_KEY:") {
+        b'K'
+    } else if zone.starts_with("REQUEST_HEADERS:") {
+        b'H'
+    } else {
+        b'U'
+    }
+}
+
+fn frame_multi_leaves(leaves: &[(&str, &str)], max_bytes: usize, zone_counts: &HashMap<&str, usize>) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(max_bytes.min(384));
+    for &(zone, val) in leaves.iter().take(GRAPH_MAX_LEAVES) {
+        let vb = val.as_bytes();
+        let take = vb.len().min(GRAPH_MAX_LEAF_BYTES);
+        if buf.len() + 3 + take > max_bytes {
+            let rem = max_bytes.saturating_sub(buf.len() + 3);
+            if rem == 0 {
+                break;
+            }
+            buf.push(0x1E);
+            buf.push(carrier_byte_for_zone(zone, zone_counts));
+            buf.push(0x1F);
+            buf.extend_from_slice(&vb[..rem]);
+            break;
+        }
+        buf.push(0x1E);
+        buf.push(carrier_byte_for_zone(zone, zone_counts));
+        buf.push(0x1F);
+        buf.extend_from_slice(&vb[..take]);
+    }
+    buf
+}
+
+fn has_sql_comment_dash(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            if i + 2 == bytes.len()
+                || matches!(bytes[i + 2], b' ' | b'\t' | b'\r' | b'\n' | b'+')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_strong_split_leaf(zone: &str, val: &str) -> bool {
+    if zone.starts_with("JSON_KEY:") {
+        return true;
+    }
+    let tr = val.trim();
+    if matches!(
+        tr,
+        "-c" | "/c" | "/C" | "-e" | "-Command" | "-command" | "-enc" | "-EncodedCommand" | "--eval"
+    ) {
+        return true;
+    }
+    if val.bytes().any(|b| {
+        matches!(b, b'\'' | b'"' | b'<' | b'>' | b';' | b'`' | b'$' | b'|' | b'\\')
+    }) || val.contains("{{")
+        || val.contains("}}")
+        || val.contains("/*")
+        || val.contains("*/")
+        || has_sql_comment_dash(val)
+        || val.contains("..")
+        || val.contains("__proto__")
+        || val.contains("constructor")
+    {
+        return true;
+    }
+    STRONG_SPLIT_KW_RE.is_match(val)
+}
+
 pub struct OnnxBytePayloadModel {
     sess: OrtSession,
     verifier_sess: Option<OrtSession>,
@@ -144,6 +278,8 @@ pub struct OnnxBytePayloadModel {
     pub stage1_gate_threshold: Option<f64>,
     pub cascade_s1_weight: f64,
     pub model_sha256: String,
+    pub has_taxonomy_heads: bool,
+    pub attack_families: Vec<String>,
     cache: Vec<Mutex<LruCache<(i64, String), f64, RandomState>>>,
     v_cache: Vec<Mutex<LruCache<(i64, String), f64, RandomState>>>,
     pub inferences: AtomicU64,
@@ -184,6 +320,8 @@ impl OnnxBytePayloadModel {
             s1_gate,
             s1_w,
             model_sha,
+            has_taxonomy_heads,
+            attack_families,
         ) = if p.is_dir() {
             let man_p = p.join("manifest.json");
             let man_raw = std::fs::read_to_string(&man_p)
@@ -205,6 +343,12 @@ impl OnnxBytePayloadModel {
             let b_thr = man.get("block_threshold").and_then(|v| v.as_f64());
             let g_thr = man.get("stage1_gate_threshold").and_then(|v| v.as_f64());
             let w1 = man.get("cascade_s1_weight").and_then(|v| v.as_f64()).unwrap_or(0.35);
+            let has_tax = man.get("has_taxonomy_heads").and_then(|v| v.as_bool()).unwrap_or(false);
+            let fams: Vec<String> = man
+                .get("attack_families")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
 
             let model_name = if prefer_int8 {
                 man.get("int8_model")
@@ -251,9 +395,9 @@ impl OnnxBytePayloadModel {
             } else {
                 None
             };
-            (mp, verified_vp, max_b, v_max_b, zc, vzc, a_thr, b_thr, g_thr, w1, expected_sha.to_string())
+            (mp, verified_vp, max_b, v_max_b, zc, vzc, a_thr, b_thr, g_thr, w1, expected_sha.to_string(), has_tax, fams)
         } else {
-            (p.to_path_buf(), None, 512, 1024, false, false, None, None, None, 0.35, String::new())
+            (p.to_path_buf(), None, 512, 1024, false, false, None, None, None, 0.35, String::new(), false, Vec::new())
         };
 
         let sess = OrtSession::load(&model_p, intra_threads, ort_lib_path)?;
@@ -281,6 +425,8 @@ impl OnnxBytePayloadModel {
             stage1_gate_threshold: s1_gate,
             cascade_s1_weight: s1_w,
             model_sha256: model_sha,
+            has_taxonomy_heads,
+            attack_families,
             cache: make_shards(),
             v_cache: make_shards(),
             inferences: AtomicU64::new(0),
@@ -559,6 +705,45 @@ impl OnnxBytePayloadModel {
     pub fn predict_proba(&self, text: &str) -> f64 {
         self.score_windows(text, 0, None).0
     }
+
+    pub fn predict_taxonomy(&self, text: &str, zone_id: i64) -> Option<(String, f64, usize)> {
+        if !self.has_taxonomy_heads || self.attack_families.len() < 2 {
+            return None;
+        }
+        let enc = Self::encode_ids(text, self.max_bytes, zone_id, self.zone_conditioned);
+        let seq_len = if self.sess.dynamic_seq {
+            ((enc.len() + 15) / 16 * 16).clamp(32, self.max_bytes)
+        } else {
+            self.max_bytes
+        };
+        let mut flat = vec![0i64; seq_len];
+        let take = enc.len().min(seq_len);
+        flat[..take].copy_from_slice(&enc[..take]);
+        let n_fam = self.attack_families.len();
+        let (_logits, fam_logits, peaks) = self
+            .sess
+            .run_logits_and_taxonomy(&mut flat, 1, seq_len, n_fam)
+            .ok()?;
+        if fam_logits.len() < n_fam || peaks.is_empty() {
+            return None;
+        }
+        let max_l = fam_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut exp_sum = 0.0_f64;
+        for &l in &fam_logits {
+            exp_sum += ((l - max_l) as f64).exp();
+        }
+        let mut best_idx = 1usize;
+        let mut best_l = fam_logits[1];
+        for (i, &l) in fam_logits.iter().enumerate().skip(2) {
+            if l > best_l {
+                best_l = l;
+                best_idx = i;
+            }
+        }
+        let conf = ((best_l - max_l) as f64).exp() / exp_sum.max(1e-12);
+        let peak_off = peaks[0].max(0) as usize;
+        Some((self.attack_families[best_idx].clone(), conf, peak_off))
+    }
 }
 
 pub fn has_only_benign_standard_headers(event: &RequestEvent) -> bool {
@@ -629,7 +814,7 @@ pub fn should_inspect_leaf(zone: &str, value: &str) -> bool {
         if tok.contains("..") || tok.contains('\0') {
             return true;
         }
-        if BASE64_TOKEN_RE.is_match(tok) {
+        if is_opaque_auth_or_b64_token(tok) {
             return false;
         }
         return true;
@@ -653,7 +838,7 @@ pub fn should_inspect_leaf(zone: &str, value: &str) -> bool {
     if PURE_WORD_RE.is_match(value) {
         return false;
     }
-    if SAFE_NO_SCHEME_PATH_RE.is_match(value) || BASE64_TOKEN_RE.is_match(value) {
+    if SAFE_NO_SCHEME_PATH_RE.is_match(value) || is_opaque_auth_or_b64_token(value) {
         return false;
     }
     if (zone.starts_with("ARGS_") || zone.starts_with("body:") || zone.starts_with("MULTIPART:"))
@@ -714,6 +899,7 @@ fn leaf_priority(zone: &str, value: &str) -> (u8, usize) {
 pub struct PayloadMlConfig {
     pub enabled: bool,
     pub onnx_model_path: String,
+    pub request_graph_model_path: String,
     pub ort_lib_path: Option<String>,
     pub explicit_alert_threshold: Option<f64>,
     pub explicit_block_threshold: Option<f64>,
@@ -730,6 +916,7 @@ pub struct PayloadMlConfig {
 struct RawPayloadMlConfig {
     enabled: bool,
     onnx_model_path: String,
+    request_graph_model_path: String,
     ort_lib_path: Option<String>,
     alert_threshold: Option<f64>,
     block_threshold: Option<f64>,
@@ -746,6 +933,7 @@ impl Default for RawPayloadMlConfig {
         Self {
             enabled: true,
             onnx_model_path: String::new(),
+            request_graph_model_path: String::new(),
             ort_lib_path: None,
             alert_threshold: None,
             block_threshold: None,
@@ -764,6 +952,7 @@ impl PayloadMlConfig {
         Self {
             enabled: raw.enabled,
             onnx_model_path: raw.onnx_model_path.trim().to_string(),
+            request_graph_model_path: raw.request_graph_model_path.trim().to_string(),
             ort_lib_path: raw.ort_lib_path.filter(|s| !s.is_empty()),
             explicit_alert_threshold: raw.alert_threshold,
             explicit_block_threshold: raw.block_threshold,
@@ -795,6 +984,10 @@ pub struct PayloadMlEngine {
     pub model: Option<Arc<OnnxBytePayloadModel>>,
     pub onnx_path: String,
     pub bundle_sig: String,
+    pub graph_sess: Option<Arc<OrtSession>>,
+    pub graph_path: String,
+    pub graph_alert_thr: f64,
+    pub graph_block_thr: f64,
     pub alert_thr: f64,
     pub block_thr: f64,
     pub max_leaf_len: usize,
@@ -852,11 +1045,54 @@ impl PayloadMlEngine {
             .or_else(|| model.as_ref().and_then(|m| m.block_threshold))
             .unwrap_or(0.88);
 
+        let mut graph_sess: Option<Arc<OrtSession>> = None;
+        let mut graph_alert_thr = 0.85_f64;
+        let mut graph_block_thr = 0.96_f64;
+        if !cfg.request_graph_model_path.is_empty() {
+            if let Some(prev) = reuse {
+                if prev.graph_path == cfg.request_graph_model_path && prev.graph_sess.is_some() {
+                    graph_sess = prev.graph_sess.clone();
+                    graph_alert_thr = prev.graph_alert_thr;
+                    graph_block_thr = prev.graph_block_thr;
+                }
+            }
+            if graph_sess.is_none() {
+                let gp = Path::new(&cfg.request_graph_model_path);
+                let onnx_gp = if gp.is_dir() {
+                    let man_p = gp.join("manifest.json");
+                    let mut m_name = "request_graph.onnx".to_string();
+                    if let Ok(raw) = std::fs::read_to_string(&man_p) {
+                        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                            let raw_alert = v.get("alert_threshold").and_then(Value::as_f64).unwrap_or(0.85);
+                            let raw_block = v.get("block_threshold").and_then(Value::as_f64).unwrap_or(0.96);
+                            graph_alert_thr = raw_alert.clamp(0.70, 0.999);
+                            graph_block_thr = raw_block.max(0.92).max(graph_alert_thr + 0.10).min(0.9995);
+                            if let Some(dm) = v.get("default_model").and_then(Value::as_str) {
+                                m_name = dm.to_string();
+                            }
+                        }
+                    }
+                    gp.join(m_name)
+                } else {
+                    gp.to_path_buf()
+                };
+                if onnx_gp.is_file() {
+                    if let Ok(s) = OrtSession::load(&onnx_gp, 2, cfg.ort_lib_path.as_deref()) {
+                        graph_sess = Some(Arc::new(s));
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             enabled: cfg.enabled,
             model,
             onnx_path: cfg.onnx_model_path.clone(),
             bundle_sig: sig,
+            graph_sess,
+            graph_path: cfg.request_graph_model_path.clone(),
+            graph_alert_thr,
+            graph_block_thr,
             alert_thr,
             block_thr,
             max_leaf_len: cfg.max_leaf_length,
@@ -864,6 +1100,51 @@ impl PayloadMlEngine {
             events_inspected: AtomicU64::new(reuse.map_or(0, |r| r.events_inspected.load(Ordering::Relaxed))),
             budget_exceeded_requests: AtomicU64::new(reuse.map_or(0, |r| r.budget_exceeded_requests.load(Ordering::Relaxed))),
         })
+    }
+
+    fn score_request_graph(&self, leaves: &[(String, String)]) -> Option<(f64, usize)> {
+        let sess = self.graph_sess.as_ref()?;
+        let mut zone_counts: HashMap<&str, usize> = HashMap::new();
+        for (z, v) in leaves {
+            if !v.is_empty() && z.starts_with("body:") {
+                *zone_counts.entry(z.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut g_leaves: Vec<(&str, &str)> = Vec::with_capacity(GRAPH_MAX_LEAVES);
+        let mut n_strong = 0usize;
+        for (z, v) in leaves {
+            if !is_graph_zone_allowed(z) || v.is_empty() || v.len() > 160 {
+                continue;
+            }
+            let is_strong = is_strong_split_leaf(z, v);
+            let is_arr_leaf = (z.starts_with("BODY_JSON:") && z.contains('['))
+                || (z.starts_with("body:") && zone_counts.get(z.as_str()).copied().unwrap_or(0) >= 2);
+            if !is_strong && !is_arr_leaf {
+                continue;
+            }
+            if is_strong {
+                n_strong += 1;
+            }
+            g_leaves.push((z.as_str(), v.as_str()));
+            if g_leaves.len() >= GRAPH_MAX_LEAVES {
+                break;
+            }
+        }
+        if g_leaves.len() < 2 || n_strong < 2 {
+            return None;
+        }
+        let framed = frame_multi_leaves(&g_leaves, GRAPH_MAX_BYTES, &zone_counts);
+        if framed.is_empty() {
+            return None;
+        }
+        let seq_len = ((framed.len() + 15) / 16 * 16).clamp(32, GRAPH_MAX_BYTES);
+        let mut flat = vec![0i64; seq_len];
+        for (i, &b) in framed.iter().take(seq_len).enumerate() {
+            flat[i] = b as i64 + 1;
+        }
+        let logits = sess.run_logits(&mut flat, 1, seq_len).ok()?;
+        let logit = logits.first().copied()? as f64;
+        Some((sigmoid(logit), g_leaves.len()))
     }
 
     #[inline]
@@ -927,8 +1208,9 @@ impl PayloadMlEngine {
 
         let leaves = extract_payload_leaves(event, 64, body_override);
         let mut candidates: Vec<(String, String)> = leaves
-            .into_iter()
+            .iter()
             .filter(|(z, v)| should_inspect_leaf(z, v))
+            .cloned()
             .collect();
         if candidates.is_empty() {
             return (0.0, Vec::new(), true);
@@ -1043,7 +1325,7 @@ impl PayloadMlEngine {
             self.budget_exceeded_requests.fetch_add(1, Ordering::Relaxed);
         }
 
-        let cal = self.calibrate_score(best_score);
+        let mut cal = self.calibrate_score(best_score);
         let mut reasons = Vec::new();
         if best_score >= self.alert_thr {
             let sample_src = if !best_win.is_empty() {
@@ -1067,6 +1349,7 @@ impl PayloadMlEngine {
             }
 
             let mut ev = Map::new();
+            let best_zone_id = zone_token_id(&best_zone);
             ev.insert("zone".into(), Value::String(best_zone));
             ev.insert("raw_prob".into(), Value::from(round_n(best_score, 4)));
             ev.insert("stage1_prob".into(), Value::from(round_n(best_s1, 4)));
@@ -1092,6 +1375,15 @@ impl PayloadMlEngine {
             );
             ev.insert("leaves".into(), Value::Array(leaf_records));
             ev.insert("model".into(), Value::String(self.model_id()));
+            if model.has_taxonomy_heads {
+                if let Some((fam_name, fam_conf, rel_peak)) = model.predict_taxonomy(&best_win, best_zone_id) {
+                    let peak_byte_off = best_off + rel_peak;
+                    detail.push_str(&format!(" family={fam_name}({fam_conf:.2}) peak@{peak_byte_off}"));
+                    ev.insert("attack_family".into(), Value::String(fam_name));
+                    ev.insert("family_confidence".into(), Value::from(round_n(fam_conf, 4)));
+                    ev.insert("peak_byte_offset".into(), Value::from(peak_byte_off));
+                }
+            }
 
             reasons.push(Reason::new(
                 "payload_ml",
@@ -1101,6 +1393,35 @@ impl PayloadMlEngine {
                 sample,
                 ev,
             ));
+        }
+        if best_score < self.block_thr && self.graph_sess.is_some() {
+            if let Some((g_prob, g_count)) = self.score_request_graph(&leaves) {
+                if g_prob >= self.graph_alert_thr {
+                    let cal_g = if g_prob >= self.graph_block_thr {
+                        let denom = (1.0 - self.graph_block_thr).max(1e-6);
+                        0.88 + 0.11 * ((g_prob - self.graph_block_thr) / denom).min(1.0)
+                    } else {
+                        let denom = (self.graph_block_thr - self.graph_alert_thr).max(1e-6);
+                        0.44 + 0.40 * ((g_prob - self.graph_alert_thr) / denom).min(1.0)
+                    };
+                    cal = cal.max(cal_g);
+                    let mut ev = Map::new();
+                    ev.insert("raw_prob".into(), Value::from(round_n(g_prob, 5)));
+                    ev.insert("calibrated".into(), Value::from(round_n(cal_g, 4)));
+                    ev.insert("leaf_count".into(), Value::from(g_count as u64));
+                    ev.insert("alert_threshold".into(), Value::from(self.graph_alert_thr));
+                    ev.insert("block_threshold".into(), Value::from(self.graph_block_thr));
+                    reasons.push(Reason::with_evidence(
+                        "payload_ml",
+                        "PAYLOAD_SPLIT_GRAPH_ML",
+                        cal_g,
+                        format!(
+                            "Cross-leaf request graph model flagged split payload across {g_count} leaves (raw={g_prob:.4}, cal={cal_g:.3})"
+                        ),
+                        ev,
+                    ));
+                }
+            }
         }
         (cal, reasons, inspected_any || (candidates.is_empty() && !budget_hit))
     }

@@ -125,7 +125,8 @@ kubectl apply -k deploy/kustomize/overlays/shadow-victorialogs
 ```
 
 ### 5. Pre-Trained ONNX Payload Bundle
-- Download the pre-trained public/synthetic ONNX bundle (`mtawaf-payload-bundle.zip`, **`payload-v13`**, two-stage cascade) from [GitHub Releases (`payload-v13`)](https://github.com/Sebiee/mtawaf/releases/tag/payload-v13), unzip it into `models/payload_v13/`, and set `payload_ml.onnx_model_path: "models/payload_v13"`. (Container images also symlink `/models/payload_v5` and `/models/current` to the baked bundle.)
+- Download the pre-trained public/synthetic ONNX bundle (`mtawaf-payload-bundle.zip`, **`payload-v14`**, two-stage cascade) from [GitHub Releases (`payload-v14`)](https://github.com/Sebiee/mtawaf/releases/tag/payload-v14), unzip it into `models/payload_v14/`, and set `payload_ml.onnx_model_path: "models/payload_v14"`. (Container images bake it as `/models/payload_v14` and link `/models/current` and the older path `/models/payload_v5` to it.)
+- The optional sequence and request-graph models live in the repository (`models/behavior_seq_v2`, `models/request_graph_v2`; trained on synthetic data by `src/mtawaf/training/train_behavior_seq.py` and `train_request_graph.py`) and are baked into images under `/models/`. They are off unless configured: `ueba.sequence_model_path: /models/behavior_seq_v2`, `payload_ml.request_graph_model_path: /models/request_graph_v2`.
 - Or retrain Engine 3 from scratch on a Colab T4/L4 GPU using [src/mtawaf/training/train_payload_colab.py](src/mtawaf/training/train_payload_colab.py) (**exclusively public & synthetic corpora** via `corpus.py`).
 
 ## License

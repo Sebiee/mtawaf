@@ -43,7 +43,8 @@ _SEG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{24,}$")
 _API_VERSION_RE = re.compile(r"^v\d{1,2}(?:\.\d+)*$", re.I)
 _TRIVIAL_WORDS = frozenset({"true", "false", "null", "none", "all", "new", "edit", "list", "index", "me", "self"})
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-_DEFAULT_GBDT_PATH = Path(__file__).resolve().parent / "capability_gbdt_v1.json"
+_DEFAULT_GBDT_PATH = Path(__file__).resolve().parent / "capability_gbdt_v2.json"
+_FALLBACK_GBDT_PATH = Path(__file__).resolve().parent / "capability_gbdt_v1.json"
 
 BOLA_FEATURE_NAMES: tuple[str, ...] = (
     "principal_stability",
@@ -198,6 +199,7 @@ class _SlotExtraction:
     obj_id: str
     is_leaf: bool
     is_query: bool = False
+    is_terminal: bool = True
 
 
 class RoutePrivacyModel:
@@ -323,13 +325,13 @@ class CapabilityTracker:
         self.flow_token_ttl_sec: float = float(c.get("flow_token_ttl_sec", 3600.0))
         self.shared_owner_threshold: int = int(c.get("shared_owner_threshold", 3))
 
-        # Pluggable cross-owner scorer: "bayesian" (Model A) or "gbdt" (Model B)
+        # Pluggable cross-owner scorer: "bayesian" (Model A), "gbdt" (Model B), or "hybrid" (joint geometric mean)
         self.scorer: str = str(c.get("scorer", "bayesian")).lower()
         self.bola_posterior_threshold: float = float(c.get("bola_posterior_threshold", 0.48))
         self.gbdt_threshold: float = float(c.get("gbdt_threshold", 0.50))
         self.gbdt_model_path: str | None = c.get("gbdt_model_path")
         self._gbdt_booster: PureNumpyBooster | None = None
-        if self.scorer == "gbdt":
+        if self.scorer in ("gbdt", "hybrid"):
             self._load_gbdt_booster()
 
         # Optional training/audit hook: called with (features, meta_dict) on evaluated candidates
@@ -380,7 +382,12 @@ class CapabilityTracker:
         self.enum_detections_total = 0
 
     def _load_gbdt_booster(self) -> None:
-        path = Path(self.gbdt_model_path) if self.gbdt_model_path else _DEFAULT_GBDT_PATH
+        if self.gbdt_model_path:
+            path = Path(self.gbdt_model_path)
+        elif _DEFAULT_GBDT_PATH.exists():
+            path = _DEFAULT_GBDT_PATH
+        else:
+            path = _FALLBACK_GBDT_PATH
         if path.exists():
             self._gbdt_booster = PureNumpyBooster.load(path)
         else:
@@ -655,7 +662,7 @@ class CapabilityTracker:
         else:
             self._tclient_opaques.move_to_end(ck)
 
-        if raw_bp not in ops and len(ops) >= 4:
+        if raw_bp not in ops and len(ops) >= 64:
             ops.popitem(last=False)
         ops[raw_bp] = None
         ops.move_to_end(raw_bp)
@@ -667,7 +674,7 @@ class CapabilityTracker:
                     self._host_ephemeral_clients.popitem(last=False)
                 ec = set()
                 self._host_ephemeral_clients[host] = ec
-            if len(ec) < 8:
+            if len(ec) < 512:
                 ec.add(tclient)
             eph_subj = _ephemeral_subject(host, tclient)
             for opq in list(ops.keys()):
@@ -723,7 +730,14 @@ class CapabilityTracker:
                 if pair not in seen_pairs:
                     seen_pairs.add(pair)
                     seen_ids.add(cleaned)
-                    out.append(_SlotExtraction(family=slot_fam, obj_id=cleaned, is_leaf=(idx == last_dyn_idx)))
+                    out.append(
+                        _SlotExtraction(
+                            family=slot_fam,
+                            obj_id=cleaned,
+                            is_leaf=(idx == last_dyn_idx),
+                            is_terminal=(idx == len(path_segs) - 1),
+                        )
+                    )
 
         if event.query:
             for k, v in urllib.parse.parse_qsl(event.query, keep_blank_values=False):
@@ -1018,7 +1032,7 @@ class CapabilityTracker:
         return False
 
     def _compute_bola_score(self, feats: tuple[float, ...]) -> tuple[float, float]:
-        """Return (p_bola, threshold) using configured scorer ('bayesian' or 'gbdt')."""
+        """Return (p_bola, threshold) using configured scorer ('bayesian', 'gbdt', or 'hybrid')."""
         if self.scorer == "gbdt" and self._gbdt_booster is not None:
             return self._gbdt_booster.predict_one(feats), self.gbdt_threshold
         f0, f1, f2, f3, f4, f5, f6, f7, f8, _f9, _f10, _f11 = feats
@@ -1030,7 +1044,13 @@ class CapabilityTracker:
         else:
             slot_prior = f4 * (1.0 - 0.65 * f5)
         p_private_slot = f8 * slot_prior * (0.50 + 0.50 * max(f6, f2, f1, f7))
-        return f0 * p_owner * p_private_slot, self.bola_posterior_threshold
+        p_bayes = f0 * p_owner * p_private_slot
+        if self.scorer == "hybrid" and self._gbdt_booster is not None:
+            p_gbdt = self._gbdt_booster.predict_one(feats)
+            r_b = max(0.0, p_bayes / max(1e-6, self.bola_posterior_threshold))
+            r_g = max(0.0, p_gbdt / max(1e-6, self.gbdt_threshold))
+            return min(1.0, 0.50 * math.sqrt(r_b * r_g)), 0.50
+        return p_bayes, self.bola_posterior_threshold
 
     def score_request(self, event: RequestEvent) -> tuple[float, list[Reason]]:
         """Evaluate request for cross-owner BOLA or unseen sequential ID enumeration."""
@@ -1053,7 +1073,7 @@ class CapabilityTracker:
         has_leaf_or_query = any(s.is_leaf or s.is_query for s in slots)
         enum_target_slots = {id(s) for s in slots if (s.is_leaf or s.is_query)} if has_leaf_or_query else {id(s) for s in slots}
 
-        for slot in slots:
+        for slot_idx, slot in enumerate(slots):
             family = slot.family
             obj_id = slot.obj_id
             self.privacy_model.observe_request(host, family, has_auth, is_leaf=slot.is_leaf)
@@ -1063,6 +1083,25 @@ class CapabilityTracker:
                 has_cap = self._has_same_principal_cap(subject, host, family, obj_id, tclient)
                 if not has_cap:
                     has_cap = self._discover_value_flow(subject, host, family, obj_id, now, tclient=tclient)
+
+            has_parent_scope = False
+            if subject and slot_idx > 0:
+                for pslot in slots[:slot_idx]:
+                    if pslot.family != family and family.startswith(pslot.family.rstrip("/") + "/"):
+                        if self._has_same_principal_cap(subject, host, pslot.family, pslot.obj_id, tclient):
+                            has_parent_scope = True
+                            break
+                        pst = self.privacy_model._stats.get((host, pslot.family))
+                        praw = pst.raw_2xx_principals.get(pslot.obj_id) if pst else None
+                        if praw and any(self._is_same_principal(host, subject, s, tclient) for s in praw):
+                            has_parent_scope = True
+                            break
+
+            is_subcollection_post = (
+                event.method.upper() == "POST"
+                and not slot.is_terminal
+                and not slot.is_query
+            )
 
             excl_post, shared_rate, diversity, leaf_ratio = self._slot_stats_features(host, family, slot.is_leaf)
             has_flow = (host, family) in self._families_with_flows
@@ -1076,7 +1115,12 @@ class CapabilityTracker:
 
             st = self.privacy_model._stats.get((host, family))
             raw_2xx = st.raw_2xx_principals.get(obj_id) if st else None
-            obj_shared = bool(raw_2xx and len(raw_2xx) >= self.shared_owner_threshold)
+            eff_shared_thr = (
+                max(2, self.shared_owner_threshold - 1)
+                if (is_subcollection_post and has_parent_scope)
+                else self.shared_owner_threshold
+            )
+            obj_shared = bool(raw_2xx and len(raw_2xx) >= eff_shared_thr)
 
             owners = self._id_owners.get((host, family, obj_id))
             other_owners = [o for o in (owners or set()) if not self._is_same_principal(host, subject, o, tclient)]
@@ -1101,12 +1145,19 @@ class CapabilityTracker:
 
             p_bola = 0.0
             thr = self.gbdt_threshold if self.scorer == "gbdt" else self.bola_posterior_threshold
+            existing_victims = 0
+            prior_err_pre = 0
             if has_owner_candidate:
                 existing_victims = len(self._cross_owner_victims.get((wk, host), ()))
                 err_dq_pre = self._error_window.get((wk, host, family))
                 cutoff_pre = now - self.unseen_enum_window_sec
                 prior_err_pre = sum(1 for ts_e, _, _ in (err_dq_pre or ()) if ts_e >= cutoff_pre)
-                target_write = (1.0 if slot.is_leaf else 0.25) if is_write else 0.0
+                if not is_write:
+                    target_write = 0.0
+                elif is_subcollection_post:
+                    target_write = 0.15 if has_parent_scope else (0.55 if slot.is_leaf else 0.25)
+                else:
+                    target_write = 1.0 if slot.is_leaf else 0.25
                 feats: tuple[float, ...] = (
                     principal_stability,
                     direct_excl,
@@ -1128,6 +1179,10 @@ class CapabilityTracker:
             is_cross_owner = bool(has_owner_candidate and p_bola >= thr)
 
             if is_cross_owner:
+                collab_subpost = is_subcollection_post and has_parent_scope and prior_err_pre == 0
+                if collab_subpost and existing_victims == 0:
+                    self._record_slot_owner_2xx(host, family, obj_id, subject, verified_ok=False, tclient=tclient)
+                    continue
                 vk = (wk, host)
                 victims = self._cross_owner_victims.get(vk)
                 if victims is None:
@@ -1138,9 +1193,19 @@ class CapabilityTracker:
                 else:
                     self._cross_owner_victims.move_to_end(vk)
                 victims.add((family, obj_id))
+                v_cnt = len(victims)
 
                 self.bola_detections_total += 1
-                if (is_write and (slot.is_leaf or p_bola >= 0.72)) or len(victims) >= 2:
+                direct_write_block = (
+                    is_write
+                    and not (is_subcollection_post and prior_err_pre == 0)
+                    and (
+                        (slot.is_leaf and slot.is_terminal)
+                        or event.method.upper() in {"PUT", "PATCH", "DELETE"}
+                        or p_bola >= 0.72
+                    )
+                )
+                if direct_write_block or v_cnt >= 2:
                     sc = 0.90 if is_write else 0.88
                     code = "CAPABILITY_CROSS_OWNER_BOLA"
                 else:
@@ -1156,16 +1221,17 @@ class CapabilityTracker:
                         detail=(
                             f"Unauthorized {'write' if is_write else 'access'} to object {obj_id} on "
                             f"{event.route_template or event.path} (p_bola={p_bola:.2f}, scorer={self.scorer}, "
-                            f"victims={len(victims)}, privacy={privacy_post:.2f}, excl={excl_post:.2f})"
+                            f"victims={max(1, v_cnt)}, privacy={privacy_post:.2f}, excl={excl_post:.2f})"
                         ),
                         evidence={
                             "family": family,
                             "object_id": obj_id,
                             "write": is_write,
                             "is_leaf": slot.is_leaf,
+                            "is_terminal": slot.is_terminal,
                             "route": event.route_template or event.path[:200],
                             "other_owners": len(other_owners),
-                            "victims": len(victims),
+                            "victims": max(1, v_cnt),
                             "privacy": round(float(privacy_post), 3),
                             "exclusivity": round(float(excl_post), 3),
                             "shared_rate": round(float(shared_rate), 3),
@@ -1418,8 +1484,42 @@ class CapabilityTracker:
 
         # Record raw 2xx principals per slot/object for empirical multi-user self-healing.
         if not is_static_ext:
-            for slot in slots:
+            for slot_idx, slot in enumerate(slots):
                 self._record_slot_owner_2xx(host, slot.family, slot.obj_id, subject, verified_ok=False, tclient=tclient)
+                if (
+                    200 <= status < 300
+                    and event.method.upper() == "POST"
+                    and not slot.is_terminal
+                    and not slot.is_query
+                    and slot_idx > 0
+                ):
+                    st_cur = self.privacy_model._stats.get((host, slot.family))
+                    raw_cur = st_cur.raw_2xx_principals.get(slot.obj_id) if st_cur else None
+                    stable_cur = [s for s in (raw_cur or ()) if not _is_opaque_subject(s)]
+                    if len(stable_cur) >= 2:
+                        has_par = False
+                        for pslot in slots[:slot_idx]:
+                            if pslot.family != slot.family and slot.family.startswith(pslot.family.rstrip("/") + "/"):
+                                pst = self.privacy_model._stats.get((host, pslot.family))
+                                praw = pst.raw_2xx_principals.get(pslot.obj_id) if pst else None
+                                stable_par = [s for s in (praw or ()) if not _is_opaque_subject(s)]
+                                if len(stable_par) >= 2 and any(self._is_same_principal(host, subject, s, tclient) for s in stable_par):
+                                    has_par = True
+                                    break
+                        if has_par:
+                            ok = (host, slot.family, slot.obj_id)
+                            owners = self._id_owners.get(ok)
+                            if owners is None:
+                                if len(self._id_owners) >= self.max_sessions * 4:
+                                    self._id_owners.popitem(last=False)
+                                owners = set()
+                                self._id_owners[ok] = owners
+                            for s in stable_cur:
+                                if len(owners) < 4:
+                                    owners.add(s)
+                            vset = self._cross_owner_victims.get((wk, host))
+                            if vset is not None:
+                                vset.discard((slot.family, slot.obj_id))
             for slot in target_slots:
                 existing_owners = self._id_owners.get((host, slot.family, slot.obj_id))
                 if not existing_owners or any(self._is_same_principal(host, subject, o, tclient) for o in existing_owners):
@@ -1437,7 +1537,10 @@ class CapabilityTracker:
                     continue
                 if status == 201 or id_entropy_bits(slot.obj_id) >= 96.0:
                     existing_owners = self._id_owners.get((host, slot.family, slot.obj_id))
-                    if not existing_owners or any(self._is_same_principal(host, subject, o, tclient) for o in existing_owners):
+                    allow_grant = (not existing_owners) if not slot.is_terminal else (
+                        not existing_owners or any(self._is_same_principal(host, subject, o, tclient) for o in existing_owners)
+                    )
+                    if allow_grant:
                         self._grant_capability(subject, host, slot.family, slot.obj_id, tclient=tclient)
                         self._prune_resolved_id(wk, host, slot.family, slot.obj_id)
 

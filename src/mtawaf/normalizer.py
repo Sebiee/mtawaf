@@ -38,12 +38,14 @@ _MULTI_SLASH_RE = re.compile(r"/{2,}")
 _BOUNDARY_RE = re.compile(r'(?i)boundary=(?:"([^"]+)"|([^;\s]+))')
 _CD_NAME_RE = re.compile(r'(?i)\bname="([^"]*)"')
 _CD_FILENAME_RE = re.compile(r'(?i)\bfilename="([^"]*)"')
-_CD_FILENAME_ALL_RE = re.compile(r"""(?i)\bfilename(\*)?\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\r\n]+))""")
+_CD_FILENAME_ALL_RE = re.compile(r"""(?i)\bfilename(\*(?:\d+\*?|\s*))?\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^;\r\n]+))""")
+_RFC2047_WORD_RE = re.compile(r"=\?([^?]+)\?([BbQq])\?([^?]*)\?=")
+_RFC2231_CONT_RE = re.compile(r"""(?i)\bfilename\*(\d+)(\*)?\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^;\r\n]+))""")
 _SUSPECT_STD_HDR_RE = re.compile(
     r"(?i)(?:%0[ad0]|%250[ad]|%e5%98%8[ad]|%ef%bc%8[da]|%c4%8[da]|[\r\n\x00\u560d\uff0d\u010d\u020d\u560a\uff0a\u010a\u020a]|[$%#]\{|\{\{|\$\(|`[^`\r\n]{2,80}`|\(\s*\)\s*\{|<\s*(?:script|svg|img|iframe|body|details|marquee|math|object|embed)\b|\bon[a-z]{3,16}\s*=|(?:java|vb)script:|\b(?:sleep|pg_sleep|benchmark)\s*\(|\bwaitfor\s+delay\b|['\"]\s*(?:or|and)\s+['\"0-9a-z]|\.\.[/\\]|%2e%2e)"
 )
 _PROTO_OR_MONGO_KEY_RE = re.compile(
-    r"(?i)(?:__proto__|constructor(?:\.|\[)|\[\$(?:ne|gt|gte|lt|lte|nin|regex|where|expr)\])"
+    r"(?i)(?:(?:^|[.\[])(?:__proto__|prototype|constructor)(?:$|[.\]])|(?:^|[.\[])\$[a-zA-Z]{2,20}\b|class\.module\.classloader)"
 )
 _SKIP_HEADERS: frozenset[str] = frozenset(
     {
@@ -126,13 +128,17 @@ _SAFE_AMP_TRANSFORM_RE = re.compile(
 )
 
 _STATIC_EXT_RE = re.compile(
-    r"(?i)(?:^/(?:org\.richfaces\.resources|javax\.faces\.resource)/[^;]+|\.(?:js|css|ecss|png|gif|jpe?g|ico|svg|woff2?|ttf|map)(?:\.jsf)?$)"
+    r"(?i)(?:^/(?:org\.richfaces\.resources|javax\.faces\.resource)/[^;]+|^/(?:favicon|apple-touch-icon(?:-precomposed)?)$|\.(?:js|css|ecss|png|gif|jpe?g|ico|svg|woff2?|ttf|map)(?:\.jsf)?$)"
 )
 _JSF_BENIGN_QUERY_RE = re.compile(r"^[A-Za-z0-9_=&./-]{0,128}$")
 _PATH_SUSPECT_CHARS: tuple[str, ...] = (";", "%", "'", '"', "<", ">", "`", "$", "{", "}", "|", "\\", "(", ")", "[", "]", ":")
 _PATH_SUSPECT_SUBSTRS: tuple[str, ...] = (
     "/web-inf/", "/meta-inf/", "/etc/", "/proc/", "/actuator/",
+    "/var/", "/root/", "/boot", "/usr/", "/opt/", "/home/", "/tmp/", "/dev/", "/sys/", "/srv/",
+    "/windows/", "/winnt/", "/inetpub/",
     ".env", ".bak", ".swp", ".old", ".sql",
+    ".ini", ".conf", ".cfg", ".pem", ".key", ".htpasswd", ".htaccess",
+    "id_rsa", "id_ed25519", "passwd", "shadow",
 )
 _BINARY_CONTENT_TYPE_PREFIXES: tuple[str, ...] = ("image/", "video/", "audio/", "font/")
 _BINARY_CONTENT_TYPES: frozenset[str] = frozenset(
@@ -601,11 +607,35 @@ def is_static_asset(method: str, path: str, query: str) -> bool:
     return True
 
 
+def is_opaque_high_entropy_id(res_id: str) -> bool:
+    """Return True for UUIDs and long mixed-alphanumeric opaque tokens (SHA-256, MD5, ULID, etc.)."""
+    if not res_id:
+        return False
+    if _SEG_UUID_RE.match(res_id):
+        return True
+    if res_id.isdigit() or len(res_id) < 16:
+        return False
+    has_digit = any(ch.isdigit() for ch in res_id)
+    has_alpha = any(ch.isalpha() for ch in res_id)
+    if not (has_digit and has_alpha):
+        return False
+    counts: dict[str, int] = {}
+    for ch in res_id:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = float(len(res_id))
+    ent = -sum((c / n) * math.log2(c / n) for c in counts.values())
+    return ent >= 3.0
+
+
 _OVERLONG_UTF8_RE = re.compile(r"(?i)%(?:c0%a|e0%80%a)([ef])")
 _OVERLONG_MULTI_RE = re.compile(
-    r"(?i)%(?:e0%80|f0%80%80|f8%80%80%80|fc%80%80%80%80)%([89ab][0-9a-f])"
+    r"(?i)%(?:e0|f0%80|f8%80%80|fc%80%80%80)%(8[01])%([89ab][0-9a-f])"
 )
 _OVERLONG_2B_RE = re.compile(r"(?i)%(c[01])%([0-9a-f]{2})")
+_OVERLONG_NIBBLE_RUN_RE = re.compile(r"(?i)(?:%[0-9a-z]{2}){2,}")
+_NON_HEX_ALNUM_RE = re.compile(r"(?i)[g-z]")
+_BARE_OVERLONG_CONT_RE = re.compile(r"(?i)(?<=\.\.)%(af|9c|dc)|%(af|9c|dc)(?=\.\.)")
+_LATIN1_OVERLONG_2B_RE = re.compile(r"([\xc0\xc1])([\x80-\xbf])")
 _DANGLING_C0C1_RE = re.compile(r"(?i)%c[01](?=[/\\.])")
 _IIS_UNICODE_ESC_RE = re.compile(r"(?i)%u([0-9a-f]{4})")
 _C0_NON_WS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -622,7 +652,9 @@ _SHELL_VAR_TAIL_RE = re.compile(
 
 
 def _sub_overlong_multi(m: re.Match[str]) -> str:
-    code = int(m.group(1), 16) & 0x3F
+    b_hi = int(m.group(1), 16) & 0x01
+    b_lo = int(m.group(2), 16) & 0x3F
+    code = (b_hi << 6) | b_lo
     return chr(code) if code >= 0x20 else ""
 
 
@@ -642,13 +674,72 @@ def _sub_iis_unicode(m: re.Match[str]) -> str:
     return chr(code)
 
 
+def _c_nibble_overflow_byte(c1: str, c2: str) -> int:
+    hi = (ord(c1) - 48) if "0" <= c1 <= "9" else (ord(c1.lower()) - 87)
+    lo = (ord(c2) - 48) if "0" <= c2 <= "9" else (ord(c2.lower()) - 87)
+    return ((hi << 4) + lo) & 0xFF
+
+
+def _sub_nibble_overflow_run(m: re.Match[str]) -> str:
+    run = m.group(0)
+    if not _NON_HEX_ALNUM_RE.search(run):
+        return run
+    n_trips = len(run) // 3
+    trips = [run[3 * k : 3 * k + 3] for k in range(n_trips)]
+    bs = [_c_nibble_overflow_byte(t[1], t[2]) for t in trips]
+    out: list[str] = []
+    i = 0
+    while i < n_trips:
+        b0 = bs[i]
+        if b0 in (0xC0, 0xC1) and i + 1 < n_trips:
+            b1 = bs[i + 1]
+            ch_code = b1 if 0x20 <= b1 <= 0x7E else (((b0 & 0x1F) << 6) | (b1 & 0x3F))
+            if 0x20 <= ch_code <= 0x7E:
+                out.append(chr(ch_code))
+                i += 2
+                continue
+        elif b0 in (0xE0, 0xF0, 0xF8, 0xFC):
+            pad = 0 if b0 == 0xE0 else (1 if b0 == 0xF0 else (2 if b0 == 0xF8 else 3))
+            if (
+                i + pad + 2 < n_trips
+                and all(bs[i + 1 + k] == 0x80 for k in range(pad))
+                and bs[i + pad + 1] in (0x80, 0x81)
+                and 0x80 <= bs[i + pad + 2] <= 0xBF
+            ):
+                ch_code = ((bs[i + pad + 1] & 0x01) << 6) | (bs[i + pad + 2] & 0x3F)
+                if 0x20 <= ch_code <= 0x7E:
+                    out.append(chr(ch_code))
+                    i += pad + 3
+                    continue
+        out.append(trips[i])
+        i += 1
+    return "".join(out)
+
+
+def _sub_bare_overlong_cont(m: re.Match[str]) -> str:
+    hx = (m.group(1) or m.group(2) or "").lower()
+    return "/" if hx == "af" else "\\"
+
+
+def _sub_latin1_overlong_2b(m: re.Match[str]) -> str:
+    b0 = ord(m.group(1))
+    b1 = ord(m.group(2))
+    code = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+    if code in (0x2E, 0x2F, 0x5C):
+        return chr(code)
+    return m.group(0)
+
+
 def _decode_overlong_utf8_slashes(val: str) -> str:
     if "%" not in val:
         return val
-    out = _OVERLONG_MULTI_RE.sub(_sub_overlong_multi, val)
+    out = _OVERLONG_NIBBLE_RUN_RE.sub(_sub_nibble_overflow_run, val)
+    out = _OVERLONG_MULTI_RE.sub(_sub_overlong_multi, out)
     out = _OVERLONG_2B_RE.sub(_sub_overlong_2b, out)
     out = _DANGLING_C0C1_RE.sub("", out)
     out = _OVERLONG_UTF8_RE.sub(lambda m: "." if m.group(1).lower() == "e" else "/", out)
+    if ".." in out:
+        out = _BARE_OVERLONG_CONT_RE.sub(_sub_bare_overlong_cont, out)
     if "%u" in out or "%U" in out:
         out = _IIS_UNICODE_ESC_RE.sub(_sub_iis_unicode, out)
     return out
@@ -665,8 +756,8 @@ def url_decode_twice(val: str) -> str:
         return val
 
 
-_MYSQL_VER_COMMENT_RE = re.compile(r"/\*!\d*\s*(.*?)\s*\*/", re.DOTALL)
-_INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*[^*]{0,256}(?:\*+(?:[^/*][^*]{0,256})?)*\*/")
+_MYSQL_VER_COMMENT_RE = re.compile(r"/\*!\d*\s*([\s\S]{0,512}?)\s*\*/")
+_INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*[^*]{0,256}\*+(?:[^/*][^*]{0,256}\*+)*/")
 _STR_CONCAT_SQ_RE = re.compile(r"'([A-Za-z0-9_./:-]{1,32})'\s*(?:\+|\|\|)\s*'([A-Za-z0-9_./:-]{1,32})'")
 _STR_CONCAT_DQ_RE = re.compile(r'"([A-Za-z0-9_./:-]{1,32})"\s*\+\s*"([A-Za-z0-9_./:-]{1,32})"')
 _SHELL_IFS_RE = re.compile(r"(?i)\$\{IFS\}|\$IFS(?:\$\d)?")
@@ -680,7 +771,8 @@ def fold_syntax_obfuscation(val: str) -> str:
         return val
     out = val
     if "/*" in out and "*/" in out:
-        out = _MYSQL_VER_COMMENT_RE.sub(lambda m: f" {m.group(1)} ", out)
+        if "/*!" in out:
+            out = _MYSQL_VER_COMMENT_RE.sub(lambda m: f" {m.group(1)} ", out)
         # Only fold inline block comments when adjacent to SQL/script tokens (not URLs/prose).
         if not out.lstrip().startswith(("http://", "https://")):
             out = _INLINE_BLOCK_COMMENT_RE.sub(" ", out)
@@ -836,7 +928,7 @@ def _maybe_decode_utf16_leaf(val: str) -> str:
     return val
 
 
-def canonicalize_leaf(zone: str, val: str, max_passes: int = 2) -> str:
+def canonicalize_leaf(zone: str, val: str, max_passes: int = 4) -> str:
     """Bounded multi-pass URL + overlong-UTF8 + escape + UTF-16 + comment/concat canonicalization."""
     if not val:
         return val
@@ -850,6 +942,8 @@ def canonicalize_leaf(zone: str, val: str, max_passes: int = 2) -> str:
             except Exception:
                 pass
             out = _decode_overlong_utf8_slashes(out)
+        if "\xc0" in out or "\xc1" in out:
+            out = _LATIN1_OVERLONG_2B_RE.sub(_sub_latin1_overlong_2b, out)
         if "\u3002" in out or "\uff0e" in out or "\uff61" in out:
             out = out.replace("\uff0e", ".")
             out = _COMPAT_ASCII_DOT_RE.sub(".", out)
@@ -938,6 +1032,8 @@ def _collect_json_leaves(
                 or ".." in ks
                 or (ks == "prototype" and key_path.endswith("constructor.prototype"))
                 or (ks == "constructor" and isinstance(v, dict) and "prototype" in v)
+                or _PROTO_OR_MONGO_KEY_RE.search(ks)
+                or _PROTO_OR_MONGO_KEY_RE.search(key_path)
                 or _EXPLOIT_META_RE.search(ks)
             ):
                 try:
@@ -1028,17 +1124,63 @@ def _parse_multipart_parts_detailed(
         m_name = _CD_NAME_RE.search(hdr_block)
         m_ct = _PART_CT_RE.search(hdr_block)
         fname = m_name.group(1) if m_name else "part"
+        def _unescape_quoted_pair(s: str) -> str:
+            if "\\" not in s:
+                return s
+            return re.sub(r'\\(["\\])', r"\1", s)
+
+        def _decode_rfc2047(s: str) -> str:
+            if "=?" not in s:
+                return s
+
+            def _repl(m_w: re.Match[str]) -> str:
+                enc_kind = m_w.group(2).upper()
+                data = m_w.group(3)
+                try:
+                    if enc_kind == "B":
+                        pad = data + ("=" * ((-len(data)) % 4))
+                        return base64.b64decode(pad).decode("utf-8", errors="replace")
+                    import quopri
+                    return quopri.decodestring(data.replace("_", " ").encode("ascii", errors="ignore")).decode("utf-8", errors="replace")
+                except Exception:
+                    return m_w.group(0)
+
+            return _RFC2047_WORD_RE.sub(_repl, s)
+
         fn_vals: list[str] = []
+        cont_parts: list[tuple[int, bool, str]] = []
         for m_fn in _CD_FILENAME_ALL_RE.finditer(hdr_block):
-            is_ext = bool(m_fn.group(1))
+            suffix = (m_fn.group(1) or "").strip()
             raw_fn = m_fn.group(2) if m_fn.group(2) is not None else (m_fn.group(3) if m_fn.group(3) is not None else (m_fn.group(4) or ""))
-            raw_fn = raw_fn.strip()
+            raw_fn = _unescape_quoted_pair(raw_fn.strip())
+            if suffix.startswith("*") and len(suffix) > 1 and suffix[1:2].isdigit():
+                # Handled by RFC 2231 continuation assembly below
+                continue
+            is_ext = suffix == "*"
             if is_ext and "''" in raw_fn:
                 raw_fn = urllib.parse.unquote(raw_fn.split("''", 1)[1])
             elif is_ext:
                 raw_fn = urllib.parse.unquote(raw_fn)
+            raw_fn = _decode_rfc2047(raw_fn)
             if raw_fn and raw_fn not in fn_vals:
                 fn_vals.append(raw_fn)
+        for m_c in _RFC2231_CONT_RE.finditer(hdr_block):
+            idx_c = int(m_c.group(1))
+            is_ext_c = bool(m_c.group(2))
+            val_c = m_c.group(3) if m_c.group(3) is not None else (m_c.group(4) if m_c.group(4) is not None else (m_c.group(5) or ""))
+            cont_parts.append((idx_c, is_ext_c, _unescape_quoted_pair(val_c.strip())))
+        if cont_parts:
+            cont_parts.sort(key=lambda t: t[0])
+            any_ext = any(t[1] for t in cont_parts)
+            joined = "".join(t[2] for t in cont_parts)
+            if any_ext:
+                if "''" in joined:
+                    joined = urllib.parse.unquote(joined.split("''", 1)[1])
+                else:
+                    joined = urllib.parse.unquote(joined)
+            joined = _decode_rfc2047(joined)
+            if joined and joined not in fn_vals:
+                fn_vals.append(joined)
         filename = "\n".join(fn_vals) if fn_vals else ""
         part_ct = m_ct.group(1).strip() if m_ct else ""
         parts.append((fname, filename, part_ct, part_body))

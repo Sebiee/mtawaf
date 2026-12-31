@@ -4,14 +4,41 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from mtawaf.geo import haversine_km
 from mtawaf.normalizer import is_static_asset, match_any_prefix_or_pattern, normalize_route
 from mtawaf.schema import Reason, RequestEvent
+
+_SEQ_LEN = 16
+_SEQ_FEAT_DIM = 14
+_LOG_DT_DENOM = math.log(601.0)
+_RECON_HINT_RE = re.compile(
+    r"(?i)(?:^|/)(?:admin|actuator|debug|internal|swagger|openapi|api-docs|graphql|graphiql|console|server-status|server-info|phpinfo|metrics|config|backup|dump|export|\.well-known/(?:security|openid)|v1/admin|manage)(?:/|$|\.)"
+)
+_SESSION_LIFECYCLE_ROUTE_RE = re.compile(
+    r"(?i)(?:^|/)(?:timeout|logout|signout|logged[-_]?out|session[-_]?expired)(?:/|$|\.)"
+)
+_PASSIVE_DOC_DOWNLOAD_RE = re.compile(
+    r"(?i)\.(?:pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|rtf|mp4|webm|mp3|wav|avi|mov|msi|dmg|pkg|deb|rpm|apk|ipa)$"
+)
+_BULK_DUMP_PATH_RE = re.compile(
+    r"(?i)(?:^|/)(?:export|dump|backup|admin|users/all|database|db)(?:/|$|-|_|\.)"
+)
+
+
+def _is_passive_document_download(method: str, path: str, route_low: str) -> bool:
+    if method.upper() not in {"GET", "HEAD"}:
+        return False
+    clean_p = path.split("?", 1)[0].split(";", 1)[0]
+    if not _PASSIVE_DOC_DOWNLOAD_RE.search(clean_p):
+        return False
+    return not bool(_BULK_DUMP_PATH_RE.search(route_low))
 
 
 @dataclass(slots=True)
@@ -36,8 +63,9 @@ class ActorProfile:
     bytes_log_mean: float = 0.0
     bytes_log_m2: float = 0.0
     bytes_max: int = 0
-    # Ephemeral cold-start session window: (ts, method, route, status, route_surprisal)
-    session_events: deque[tuple[float, str, str, int, float]] = field(default_factory=lambda: deque(maxlen=16))
+    # Ephemeral cold-start session window:
+    # (ts, method, route, status, route_surprisal, path_depth, query_arity, is_recon_hint, was_blocked)
+    session_events: deque[tuple[float, str, str, int, float, int, int, bool, bool]] = field(default_factory=lambda: deque(maxlen=16))
 
 
 @dataclass(slots=True)
@@ -156,6 +184,12 @@ class HostModel:
         if self.route_bytes_n.get(route, 0) < 3:
             return False
         return bytes_sent <= self.route_bytes_max.get(route, 0) * 2.0
+
+    def method_route_count(self, method: str, route: str) -> int:
+        return self.method_route_counts.get((method, route), 0)
+
+    def is_established_route(self, method: str, route: str, min_obs: int = 10) -> bool:
+        return self.method_route_counts.get((method, route), 0) >= min_obs
 
     def route_surprisal(self, method: str, route: str) -> float:
         c = self.method_route_counts.get((method, route), 0)
@@ -538,7 +572,7 @@ class UebaEngine:
         self.store = store or UebaStore(":memory:")
         cfg = cfg or {}
         self.max_kmh = float(cfg.get("impossible_travel_kmh", 900.0))
-        self.min_km = float(cfg.get("impossible_travel_min_km", 300.0))
+        self.min_km = float(cfg.get("impossible_travel_min_km", 650.0))
         self.max_dt_sec = float(cfg.get("impossible_travel_max_dt_sec", 43200.0))
         self.min_actor_events = int(cfg.get("min_actor_events_for_workflow", 25))
         self.surprisal_thr = float(cfg.get("workflow_surprisal_threshold", 5.0))
@@ -559,12 +593,149 @@ class UebaEngine:
                 ["/export", "/dump", "/backup", "/admin", "/api-keys", "/tokens", "/users/all", "/billing", "/audit", "/download"],
             )
         )
+        self.sequence_model_path = str(cfg.get("sequence_model_path") or "").strip()
+        self._seq_sess: Any = None
+        self._seq_in_name = "seq_features"
+        self._seq_feat_dim = _SEQ_FEAT_DIM
+        self.seq_alert_thr = 0.85
+        self.seq_block_thr = 0.96
+        if self.sequence_model_path:
+            self._load_sequence_model(self.sequence_model_path)
+
+    def _load_sequence_model(self, path_str: str) -> None:
+        import onnxruntime as ort  # type: ignore
+
+        p = Path(path_str)
+        if not p.exists():
+            return
+        if p.is_dir():
+            man_p = p / "manifest.json"
+            if not man_p.exists():
+                return
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            self._seq_feat_dim = max(_SEQ_FEAT_DIM, int(man.get("feat_dim", _SEQ_FEAT_DIM)))
+            raw_alert = float(man.get("alert_threshold", 0.85))
+            raw_block = float(man.get("block_threshold", 0.96))
+            self.seq_alert_thr = max(0.55, min(0.999, raw_alert))
+            self.seq_block_thr = min(0.9995, max(0.85, self.seq_alert_thr + 0.10, raw_block))
+            onnx_p = p / str(man.get("default_model", "behavior_seq.onnx"))
+        else:
+            onnx_p = p
+        if not onnx_p.exists():
+            return
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self._seq_sess = ort.InferenceSession(str(onnx_p), sess_options=so, providers=["CPUExecutionProvider"])
+        self._seq_in_name = self._seq_sess.get_inputs()[0].name
+
+    def record_blocked_probe(self, event: RequestEvent, status: int) -> None:
+        """Persist an immediate self-blocked request into the actor's ephemeral recon window."""
+        if is_static_asset(event.method, event.path, event.query) or event.client_kind != "other":
+            return
+        prof = self.store.get_actor(event.entity_key)
+        host_model = self.store.get_host_model(event.host)
+        route = event.route_template or normalize_route(event.path)[0]
+        host_warm = host_model.is_warm(
+            self.min_host_events_for_novelty,
+            self.min_host_clients_for_novelty,
+            self.min_host_span_sec_for_novelty,
+        )
+        r_surp = host_model.route_surprisal(event.method, route) if host_warm else 7.0
+        cutoff_ses = event.ts - self.novel_session_window_sec
+        while prof.session_events and prof.session_events[0][0] < cutoff_ses:
+            prof.session_events.popleft()
+        p_depth = sum(1 for seg in event.path.split("/") if seg)
+        q_arity = sum(1 for part in event.query.split("&") if part) if event.query else 0
+        prof.session_events.append((event.ts, event.method, route, int(status), r_surp, p_depth, q_arity, True, True))
+        self.store.save_actor(prof)
+
+    def _score_session_sequence(
+        self,
+        win_events: list[tuple[float, str, str, int, float, int, int, bool, bool]],
+        n_distinct: int,
+        n_errors: int,
+        n_rare_routes: int,
+        is_dc: bool,
+        host_warm: bool = True,
+    ) -> tuple[float, bool] | None:
+        if self._seq_sess is None:
+            return None
+        is_v2 = self._seq_feat_dim >= 16
+        min_len = 4 if is_v2 else 5
+        min_dist = 3 if is_v2 else 4
+        if len(win_events) < min_len or n_distinct < min_dist:
+            return None
+        n_recon_hints = sum(1 for e in win_events if e[7])
+        n_blocked = sum(1 for e in win_events if e[8])
+        n_2xx = sum(1 for e in win_events if 200 <= e[3] < 300)
+        if len(win_events) >= 8 and (n_2xx / float(len(win_events))) > 0.80 and n_blocked == 0 and n_recon_hints == 0:
+            return None
+        if is_v2:
+            if host_warm:
+                if not (n_errors + n_blocked >= 1 or n_recon_hints >= 2 or (n_rare_routes >= 3 and is_dc)):
+                    return None
+            elif not (n_blocked >= 1 or (n_errors >= 2 and n_recon_hints >= 1) or n_errors >= 3):
+                return None
+        elif not (n_errors >= 1 or n_recon_hints >= 2 or (n_rare_routes >= 3 and is_dc)):
+            return None
+        import numpy as np
+
+        tail = win_events[-_SEQ_LEN:]
+        feat_dim = self._seq_feat_dim
+        arr = np.zeros((1, _SEQ_LEN, feat_dim), dtype=np.float32)
+        start = _SEQ_LEN - len(tail)
+        seen: set[tuple[str, str]] = set()
+        prev_ts = 0.0
+        prev_pfx = ""
+        for i, (t_ev, m_ev, rt_ev, st_ev, sp_ev, depth_ev, q_arity_ev, hint_ev, blk_ev) in enumerate(tail):
+            pos = start + i
+            dt = 0.0 if i == 0 else max(0.0, t_ev - prev_ts)
+            prev_ts = t_ev
+            is_w = m_ev in {"POST", "PUT", "PATCH", "DELETE"}
+            rkey = (m_ev, rt_ev)
+            novel = rkey not in seen
+            seen.add(rkey)
+            trimmed = rt_ev.strip("/")
+            pfx = trimmed.split("/", 1)[0] if trimmed else ""
+            pfx_sw = (i > 0 and pfx != prev_pfx)
+            prev_pfx = pfx
+            arr[0, pos, 0] = 1.0
+            arr[0, pos, 1] = math.log1p(min(dt, 600.0)) / _LOG_DT_DENOM
+            arr[0, pos, 2] = 0.0 if is_w else 1.0
+            arr[0, pos, 3] = 1.0 if is_w else 0.0
+            arr[0, pos, 4] = 1.0 if 200 <= st_ev < 300 else 0.0
+            arr[0, pos, 5] = 1.0 if 300 <= st_ev < 400 else 0.0
+            arr[0, pos, 6] = 1.0 if st_ev in (401, 403) else 0.0
+            arr[0, pos, 7] = 1.0 if st_ev in (404, 405) else 0.0
+            arr[0, pos, 8] = 1.0 if 500 <= st_ev < 600 else 0.0
+            arr[0, pos, 9] = min(max(sp_ev, 0.0), 14.0) / 14.0
+            arr[0, pos, 10] = 1.0 if novel else 0.0
+            arr[0, pos, 11] = 1.0 if pfx_sw else 0.0
+            arr[0, pos, 12] = min(max(depth_ev, 0), 8) / 8.0
+            arr[0, pos, 13] = min(1.0, (0.65 if hint_ev else 0.0) + min(max(q_arity_ev, 0), 8) * 0.05)
+            if feat_dim >= 16:
+                arr[0, pos, 14] = 1.0 if blk_ev else 0.0
+                arr[0, pos, 15] = 1.0 if host_warm else 0.0
+
+        out = self._seq_sess.run(None, {self._seq_in_name: arr})[0]
+        logit = float(np.asarray(out).reshape(-1)[0])
+        prob = 1.0 / (1.0 + math.exp(-max(-25.0, min(25.0, logit))))
+        corroborated = prob >= self.seq_block_thr and (
+            (n_blocked >= 1 and (n_errors + n_blocked >= 2 or n_recon_hints >= 2))
+            or (n_errors >= 2 and n_recon_hints >= 1)
+            or n_errors >= 3
+        )
+        return prob, corroborated
 
     def score_and_update(
         self,
         event: RequestEvent,
         persist: bool = True,
         is_baseline: bool = False,
+        was_blocked_hint: bool = False,
     ) -> tuple[float, list[Reason]]:
         if is_static_asset(event.method, event.path, event.query):
             return 0.0, []
@@ -585,8 +756,10 @@ class UebaEngine:
         # 1. Impossible Travel + JA4 / ASN fusion (only meaningful when actor_id or session_id is tracked across IPs)
         new_ja4 = bool(event.tls_ja4 and prof.seen_ja4s and event.tls_ja4 not in prof.seen_ja4s)
         has_identity = bool(event.actor_id or event.session_id)
+        is_lifecycle_route = bool(_SESSION_LIFECYCLE_ROUTE_RE.search(route_low))
         if (
             has_identity
+            and not is_lifecycle_route
             and event.geo is not None
             and event.geo.lat is not None
             and event.geo.lon is not None
@@ -607,9 +780,17 @@ class UebaEngine:
                                  "threshold_kmh": self.max_kmh, "new_ja4": bool(new_ja4), "ja4": event.tls_ja4,
                                  "known_ja4s": len(prof.seen_ja4s), "vpn_or_dc": bool(event.geo.is_vpn_or_dc),
                                  "entity": event.entity_key}
+                    same_country = bool(
+                        prof.last_country
+                        and event.geo.country
+                        and prof.last_country.upper() == event.geo.country.upper()
+                    )
                     if new_ja4:
-                        travel_score = 0.72 + (0.08 if is_sensitive else 0.0) + (0.05 if event.geo.is_vpn_or_dc else 0.0)
-                        travel_score = min(0.84, travel_score)
+                        if same_country and dist_km < 1500.0 and not is_sensitive:
+                            travel_score = 0.42
+                        else:
+                            travel_score = 0.72 + (0.08 if is_sensitive else 0.0) + (0.05 if event.geo.is_vpn_or_dc else 0.0)
+                            travel_score = min(0.84, travel_score)
                         reasons.append(
                             Reason(
                                 engine="ueba",
@@ -704,12 +885,13 @@ class UebaEngine:
                     )
                 )
 
-        # 3. Response-volume / Bulk Data Exfiltration anomaly (skip 101 WebSocket upgrades & known large-payload routes)
+        # 3. Response-volume / Bulk Data Exfiltration anomaly (skip 101 WebSocket upgrades, passive doc downloads & known large-payload routes)
         if (
             prof.bytes_n >= self.min_actor_events
             and event.bytes_sent >= self.exfil_min_bytes
             and event.status < 400
             and event.status != 101
+            and not _is_passive_document_download(event.method, event.path, route_low)
             and not host_model.is_normal_route_size(route, event.bytes_sent)
         ):
             log_b = math.log2(event.bytes_sent + 1.0)
@@ -738,20 +920,24 @@ class UebaEngine:
                 )
 
         # 3b. Learned Host-Rarity / Cold-Start Session Surprisal (zero hardcoded route names)
+        host_warm = host_model.is_warm(
+            self.min_host_events_for_novelty,
+            self.min_host_clients_for_novelty,
+            self.min_host_span_sec_for_novelty,
+        )
         if (
             not is_baseline
             and event.client_kind == "other"
-            and host_model.is_warm(
-                self.min_host_events_for_novelty,
-                self.min_host_clients_for_novelty,
-                self.min_host_span_sec_for_novelty,
-            )
+            and (host_warm or (self._seq_sess is not None and self._seq_feat_dim >= 16))
         ):
-            r_surp = host_model.route_surprisal(event.method, route)
+            r_surp = host_model.route_surprisal(event.method, route) if host_warm else 7.0
             cutoff_ses = event.ts - self.novel_session_window_sec
             while prof.session_events and prof.session_events[0][0] < cutoff_ses:
                 prof.session_events.popleft()
-            cur_entry = (event.ts, event.method, route, event.status, r_surp)
+            p_depth = sum(1 for seg in event.path.split("/") if seg)
+            q_arity = sum(1 for part in event.query.split("&") if part) if event.query else 0
+            is_recon_hint = is_sensitive or bool(was_blocked_hint) or (_RECON_HINT_RE.search(event.path) is not None)
+            cur_entry = (event.ts, event.method, route, event.status, r_surp, p_depth, q_arity, is_recon_hint, bool(was_blocked_hint))
             if persist:
                 prof.session_events.append(cur_entry)
                 win_events = list(prof.session_events)
@@ -760,28 +946,73 @@ class UebaEngine:
 
             distinct_endpoints: dict[tuple[str, str], float] = {}
             n_errors = 0
-            for _, m_ev, rt_ev, st_ev, sp_ev in win_events:
+            n_blocked = 0
+            n_2xx = 0
+            for _, m_ev, rt_ev, st_ev, sp_ev, _, _, _, blk_ev in win_events:
                 k_mr = (m_ev, rt_ev)
                 if k_mr not in distinct_endpoints or sp_ev > distinct_endpoints[k_mr]:
                     distinct_endpoints[k_mr] = sp_ev
-                if st_ev in (401, 403, 404, 422):
+                if 200 <= st_ev < 300:
+                    n_2xx += 1
+                elif st_ev in (401, 403, 404, 422):
                     n_errors += 1
+                if blk_ev:
+                    n_blocked += 1
 
             n_distinct = len(distinct_endpoints)
-            if n_distinct >= self.novel_session_min_routes:
+            n_rare_routes = sum(
+                1
+                for (m_ev, rt_ev), sp in distinct_endpoints.items()
+                if sp >= self.novel_route_surprisal_bits and not (host_warm and host_model.is_established_route(m_ev, rt_ev))
+            )
+            is_dc = bool(event.geo and event.geo.is_vpn_or_dc)
+            seq_res = self._score_session_sequence(win_events, n_distinct, n_errors, n_rare_routes, is_dc, host_warm=host_warm)
+            if seq_res is not None and seq_res[0] >= self.seq_alert_thr:
+                seq_prob, corroborated = seq_res
+                if seq_prob >= self.seq_block_thr:
+                    denom = max(1e-6, 1.0 - self.seq_block_thr)
+                    seq_sc = 0.72 + 0.16 * min(1.0, (seq_prob - self.seq_block_thr) / denom)
+                else:
+                    denom = max(1e-6, self.seq_block_thr - self.seq_alert_thr)
+                    seq_sc = 0.42 + 0.24 * min(1.0, (seq_prob - self.seq_alert_thr) / denom)
+                novelty_score = max(novelty_score, seq_sc)
+                reasons.append(
+                    Reason(
+                        engine="ueba",
+                        code="AGENTIC_RECON_SEQUENCE_ML",
+                        score=seq_sc,
+                        detail=(
+                            f"Session sequence model flagged agentic recon trajectory "
+                            f"(p={seq_prob:.4f}, len={len(win_events)}, distinct={n_distinct}, errors={n_errors}, blocked={n_blocked})"
+                        ),
+                        evidence={
+                            "seq_prob": round(seq_prob, 5),
+                            "alert_threshold": self.seq_alert_thr,
+                            "block_threshold": self.seq_block_thr,
+                            "window_len": len(win_events),
+                            "distinct_endpoints": n_distinct,
+                            "rare_routes": n_rare_routes,
+                            "errors": n_errors,
+                            "blocked_steps": n_blocked,
+                            "corroborated_recon": corroborated,
+                            "host_warm": host_warm,
+                            "is_dc": is_dc,
+                            "entity": event.entity_key,
+                        },
+                    )
+                )
+
+            if host_warm and prof.event_count < self.min_actor_events and n_distinct >= self.novel_session_min_routes:
                 top_k = sorted(distinct_endpoints.values(), reverse=True)[: self.novel_session_min_routes]
                 top_k_mean_surp = sum(top_k) / float(len(top_k))
-                n_rare_routes = sum(1 for sp in distinct_endpoints.values() if sp >= self.novel_route_surprisal_bits)
-                n_rare_writes = sum(
-                    1
-                    for (m_ev, _), sp in distinct_endpoints.items()
-                    if m_ev in {"POST", "PUT", "PATCH", "DELETE"} and sp >= self.novel_route_surprisal_bits
-                )
                 write_routes = [
                     rt_ev
                     for (m_ev, rt_ev), sp in distinct_endpoints.items()
-                    if m_ev in {"POST", "PUT", "PATCH", "DELETE"} and sp >= self.novel_route_surprisal_bits
+                    if m_ev in {"POST", "PUT", "PATCH", "DELETE"}
+                    and sp >= self.novel_route_surprisal_bits
+                    and not host_model.is_established_route(m_ev, rt_ev)
                 ]
+                n_rare_writes = len(write_routes)
                 has_sensitive_write = any(
                     any(p in rt_ev.lower() for p in self.sensitive_patterns)
                     for rt_ev in write_routes
@@ -791,24 +1022,33 @@ class UebaEngine:
                 )
                 asn = event.geo.asn if event.geo else None
                 country = event.geo.country if event.geo else ""
-                is_dc = bool(event.geo and event.geo.is_vpn_or_dc)
                 rare_origin, origin_lbl = host_model.is_rare_origin(asn, country, is_dc)
+                high_2xx_clean = (
+                    len(win_events) >= 6
+                    and (n_2xx / float(len(win_events))) > 0.80
+                    and n_blocked == 0
+                    and not has_sensitive_write
+                )
 
                 if (
-                    top_k_mean_surp >= self.novel_session_mean_surprisal_bits
+                    not high_2xx_clean
+                    and top_k_mean_surp >= self.novel_session_mean_surprisal_bits
                     and n_rare_routes >= 3
                     and (
-                        (n_rare_writes >= 1 and n_errors >= 1)
-                        or (n_rare_writes >= 2 and rare_origin and (n_errors >= 1 or has_sensitive_write or distinct_write_prefixes >= 2))
+                        (n_rare_writes >= 1 and (n_errors >= 2 or (n_errors >= 1 and (is_dc or n_blocked >= 1 or has_sensitive_write))))
+                        or (n_rare_writes >= 2 and rare_origin and (n_errors >= 1 or has_sensitive_write or (distinct_write_prefixes >= 2 and is_dc)))
                         or (n_errors >= 3 and rare_origin)
                     )
                 ):
-                    novelty_score = min(
-                        0.78,
-                        0.48
-                        + 0.05 * min(4, n_rare_writes)
-                        + 0.04 * min(3, n_errors)
-                        + (0.08 if rare_origin else 0.0),
+                    novelty_score = max(
+                        novelty_score,
+                        min(
+                            0.78,
+                            0.48
+                            + 0.05 * min(4, n_rare_writes)
+                            + 0.04 * min(3, n_errors)
+                            + (0.08 if rare_origin else 0.0),
+                        ),
                     )
                     origin_note = f", {origin_lbl}" if rare_origin else ""
                     reasons.append(
@@ -824,7 +1064,7 @@ class UebaEngine:
                             # The session's requests this finding is about:
                             # [age s, method, route, status, route surprisal bits].
                             evidence={"session": [[round(event.ts - t_ev, 1), m_ev, rt_ev, st_ev, round(sp_ev, 2)]
-                                                  for t_ev, m_ev, rt_ev, st_ev, sp_ev in win_events[-16:]],
+                                                  for t_ev, m_ev, rt_ev, st_ev, sp_ev, _, _, _, _ in win_events[-16:]],
                                       "distinct_endpoints": n_distinct, "rare_routes": n_rare_routes,
                                       "rare_writes": n_rare_writes, "errors": n_errors,
                                       "top_k_mean_surprisal_bits": round(top_k_mean_surp, 2),
@@ -901,7 +1141,7 @@ class UebaEngine:
                 prof.bytes_log_m2 += delta * (lb - prof.bytes_log_mean)
                 prof.bytes_max = max(prof.bytes_max, event.bytes_sent)
             is_dc_ev = bool(event.geo and event.geo.is_vpn_or_dc)
-            no_ses_errors = not any(st in (401, 403, 404, 422) for _, _, _, st, _ in prof.session_events)
+            no_ses_errors = not any(e[3] in (401, 403, 404, 422) for e in prof.session_events)
             if is_baseline or event.client_kind in ("internal", "regular"):
                 host_model.observe_status(event.status)
                 self.store.mark_host_dirty(event.host)
@@ -939,6 +1179,7 @@ class UebaEngine:
         prof = self.store.get_actor(event.entity_key)
         host_model = self.store.get_host_model(event.host)
         route = event.route_template or normalize_route(event.path)[0]
+        route_low = route.lower()
         reasons: list[Reason] = []
         exfil_score = 0.0
 
@@ -947,6 +1188,7 @@ class UebaEngine:
             and event.bytes_sent >= self.exfil_min_bytes
             and event.status < 400
             and event.status != 101
+            and not _is_passive_document_download(event.method, event.path, route_low)
             and not host_model.is_normal_route_size(route, event.bytes_sent)
         ):
             log_b = math.log2(event.bytes_sent + 1.0)
@@ -995,5 +1237,75 @@ class UebaEngine:
                 )
                 self.store.mark_host_dirty(event.host)
             self.store.save_actor(prof)
+
+        if persist and event.client_kind == "other":
+            host_warm = host_model.is_warm(
+                self.min_host_events_for_novelty,
+                self.min_host_clients_for_novelty,
+                self.min_host_span_sec_for_novelty,
+            )
+            if host_warm or (self._seq_sess is not None and self._seq_feat_dim >= 16):
+                r_surp = host_model.route_surprisal(event.method, route) if host_warm else 7.0
+                cutoff_ses = event.ts - self.novel_session_window_sec
+                while prof.session_events and prof.session_events[0][0] < cutoff_ses:
+                    prof.session_events.popleft()
+                p_depth = sum(1 for seg in event.path.split("/") if seg)
+                q_arity = sum(1 for part in event.query.split("&") if part) if event.query else 0
+                is_recon_hint = any(p in route.lower() for p in self.sensitive_patterns) or (
+                    _RECON_HINT_RE.search(event.path) is not None
+                )
+                prof.session_events.append((event.ts, event.method, route, event.status, r_surp, p_depth, q_arity, is_recon_hint, False))
+                win_events = list(prof.session_events)
+                min_len = 4 if self._seq_feat_dim >= 16 else 5
+                if self._seq_sess is not None and len(win_events) >= min_len:
+                    distinct_endpoints: dict[tuple[str, str], float] = {}
+                    n_errors = 0
+                    n_blocked = 0
+                    for _, m_ev, rt_ev, st_ev, sp_ev, _, _, _, blk_ev in win_events:
+                        k_mr = (m_ev, rt_ev)
+                        if k_mr not in distinct_endpoints or sp_ev > distinct_endpoints[k_mr]:
+                            distinct_endpoints[k_mr] = sp_ev
+                        if st_ev in (401, 403, 404, 422):
+                            n_errors += 1
+                        if blk_ev:
+                            n_blocked += 1
+                    n_distinct = len(distinct_endpoints)
+                    n_rare_routes = sum(1 for sp in distinct_endpoints.values() if sp >= self.novel_route_surprisal_bits)
+                    is_dc = bool(event.geo and event.geo.is_vpn_or_dc)
+                    seq_res = self._score_session_sequence(win_events, n_distinct, n_errors, n_rare_routes, is_dc, host_warm=host_warm)
+                    if seq_res is not None and seq_res[0] >= self.seq_alert_thr:
+                        seq_prob, corroborated = seq_res
+                        if seq_prob >= self.seq_block_thr:
+                            denom = max(1e-6, 1.0 - self.seq_block_thr)
+                            seq_sc = 0.72 + 0.16 * min(1.0, (seq_prob - self.seq_block_thr) / denom)
+                        else:
+                            denom = max(1e-6, self.seq_block_thr - self.seq_alert_thr)
+                            seq_sc = 0.42 + 0.24 * min(1.0, (seq_prob - self.seq_alert_thr) / denom)
+                        exfil_score = max(exfil_score, seq_sc)
+                        reasons.append(
+                            Reason(
+                                engine="ueba",
+                                code="AGENTIC_RECON_SEQUENCE_ML",
+                                score=seq_sc,
+                                detail=(
+                                    f"Session sequence model flagged agentic recon trajectory "
+                                    f"(p={seq_prob:.4f}, len={len(win_events)}, distinct={n_distinct}, errors={n_errors}, blocked={n_blocked})"
+                                ),
+                                evidence={
+                                    "seq_prob": round(seq_prob, 5),
+                                    "alert_threshold": self.seq_alert_thr,
+                                    "block_threshold": self.seq_block_thr,
+                                    "window_len": len(win_events),
+                                    "distinct_endpoints": n_distinct,
+                                    "rare_routes": n_rare_routes,
+                                    "errors": n_errors,
+                                    "blocked_steps": n_blocked,
+                                    "corroborated_recon": corroborated,
+                                    "host_warm": host_warm,
+                                    "is_dc": is_dc,
+                                    "entity": event.entity_key,
+                                },
+                            )
+                        )
 
         return float(exfil_score), reasons

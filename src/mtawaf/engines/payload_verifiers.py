@@ -111,10 +111,13 @@ _FILENAME_TRAVERSAL_OR_CMD_RE = re.compile(
     """
 )
 _STRICT_JSON_KEY_RE = re.compile(
-    r"""(?ix)(?:["']?(?:__proto__|constructor\s*(?:\.|["']\s*:\s*\{\s*["']prototype))["']?|(?:^|[\[\."'])\$(?:where|function|accumulator|ne|gt|gte|lt|lte|nin|regex|expr)(?:$|[\]\."':]))"""
+    r"""(?ix)(?:["']?(?:__proto__|constructor\s*(?:\.|\[["']?prototype|["']\s*:\s*\{\s*["']prototype))["']?|(?:\.|\[)__proto__(?:\.|\]|$)|class\.module\.classloader|(?:^|[\[\."'])\$(?:where|function|accumulator|ne|gt|gte|lt|lte|nin|regex|expr)(?:$|[\]\."':]))"""
 )
 _RAW_CRLF_SPLIT_RE = re.compile(
     r"(?im)(?:\r\n|\n|\r)[ \t]*(?:set-cookie|location|content-length|transfer-encoding|x-forwarded-for)[ \t]*:|(?:\r\n|\n|\r)HTTP/1\.[01][ \t]+\d{3}|(?:\r\n|\n|\r)[ \t]*(?:rcpt[ \t]+to|mail[ \t]+from)[ \t]*:|(?:\r\n)[ \t]*data[ \t]*\r\n"
+)
+_DOUBLE_CRLF_BODY_SPLIT_RE = re.compile(
+    r"(?i)(?:\r\n\r\n|\n\n)\s*(?:<(?:!doctype|html|head|body|script|svg|img|iframe|meta)\b|HTTP/1\.[01]\s+\d{3})"
 )
 _BODY_RESP_SMTP_SPLIT_RE = re.compile(
     r"(?im)(?:\r\n|\n|\r)HTTP/1\.[01][ \t]+\d{3}|(?:\r\n|\n|\r)[ \t]*(?:rcpt[ \t]+to|mail[ \t]+from)[ \t]*:|(?:\r\n)[ \t]*data[ \t]*\r\n"
@@ -122,7 +125,7 @@ _BODY_RESP_SMTP_SPLIT_RE = re.compile(
 _ANY_HDR_CRLF_SPLIT_RE = re.compile(
     r"(?m)(?:\r\n|\n|\r)[ \t]*[A-Za-z][A-Za-z0-9-]{1,40}[ \t]*:[ \t]*\S"
 )
-_UNICODE_CRLF_TRUNC_RE = re.compile(r"[\u560d\uff0d\u010d\u020d][\u560a\uff0a\u010a\u020a]")
+_UNICODE_CRLF_TRUNC_RE = re.compile(r"[\u560d\uff0d\u010d\u020d\u560a\uff0a\u010a\u020a]{2}|[\u560d\uff0d\u010d\u020d\u560a\uff0a\u010a\u020a]\s*[A-Za-z][A-Za-z0-9-]{1,32}\s*:")
 _MARKDOWN_FENCE_RE = re.compile(r"```[\s\S]*?```|`[^`\r\n]{1,200}`")
 _ACTIVE_DOM_TAG_SINK_RE = re.compile(
     r"""(?ix)
@@ -710,6 +713,8 @@ def verify_strict_zone_invariants(zone: str, text: str) -> VerifierVerdict:
                 if any(h in chk_low for h in ("http/1.", "rcpt to:", "mail from:", "data\r\n")) and _BODY_RESP_SMTP_SPLIT_RE.search(chk_text):
                     return VerifierVerdict("confirm_attack", "crlf_header_or_smtp_splitting", 0.999)
             else:
+                if _DOUBLE_CRLF_BODY_SPLIT_RE.search(text):
+                    return VerifierVerdict("confirm_attack", "crlf_response_body_splitting", 0.999)
                 if any(h in t_low for h in _CRLF_KW_HINTS) and _RAW_CRLF_SPLIT_RE.search(text):
                     return VerifierVerdict("confirm_attack", "crlf_header_or_smtp_splitting", 0.999)
                 if _ANY_HDR_CRLF_SPLIT_RE.search(text):
