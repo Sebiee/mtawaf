@@ -169,6 +169,8 @@ pub struct MtawafPipeline {
     pub cohort_engine: Arc<CohortCampaignEngine>,
     pub summarizer: Arc<AsyncCampaignSummarizer>,
     earned_regular: Box<[Mutex<LruCache<(String, String), [u64; 4], RandomState>>]>,
+    /// Per-client token bucket (tokens, last ts) for paced throttles.
+    throttle_pace: Box<[Mutex<LruCache<String, (f64, f64), RandomState>>]>,
     req_corr: Box<[Mutex<LruCache<String, (bool, i32), RandomState>>]>,
     pub total_events: AtomicU64,
     pub upstream_blocked_total: AtomicU64,
@@ -246,6 +248,10 @@ impl MtawafPipeline {
             .map(|_| Mutex::new(LruCache::with_hasher(er_cap, RandomState::new())))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let throttle_pace: Box<[Mutex<LruCache<String, (f64, f64), RandomState>>]> = (0..EARNED_REGULAR_SHARDS)
+            .map(|_| Mutex::new(LruCache::with_hasher(er_cap, RandomState::new())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         if !db.is_memory() {
             if let Some(raw_ring) = db.get_kv("backtest_ring_v1") {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw_ring) {
@@ -320,6 +326,7 @@ impl MtawafPipeline {
             cohort_engine,
             summarizer,
             earned_regular,
+            throttle_pace,
             req_corr,
             total_events: AtomicU64::new(0),
             upstream_blocked_total: AtomicU64::new(0),
@@ -512,19 +519,60 @@ impl MtawafPipeline {
         (waf_body_sc, static_sc)
     }
 
-    /// Attack weight (0-5) of a request for the burst window and earned trust,
-    /// from mtawaf's own payload and protocol scores. Trusted clients always get 0.
-    fn compute_attack_signal(&self, event: &RequestEvent, payload_score: f64, hard_p: f64, soft_p: f64) -> i32 {
+    /// A throttle on behavioral grounds only paces the client instead of refusing everything:
+    /// when neither this request nor the client's long window holds attack evidence, up to
+    /// `policy.throttle_pace_per_min` requests a minute pass and only the rest get 429. A
+    /// misfiring behavioral rule then costs a slow, clean client nothing, while a fast client is
+    /// still cut to the pace and a client with attack evidence is refused as before.
+    fn pace_throttle(
+        &self,
+        event: &RequestEvent,
+        cfg: &PolicyConfig,
+        attack_signal: i32,
+        enforced: &mut DecisionTier,
+        explain: &mut DecisionExplain,
+    ) {
+        let pace = cfg.throttle_pace_per_min;
+        if *enforced != DecisionTier::Throttle || pace <= 0.0 || attack_signal > 0 {
+            return;
+        }
+        if self.burst_tracker.recent_attack_count(&event.client_ip, event.ts) > 0 {
+            return;
+        }
+        // The bucket holds 10 seconds of pace: a client at or below the pace never runs dry, a
+        // faster one gets only a short burst before 429s.
+        let capacity = (pace / 6.0).max(1.0);
+        let sh = earned_shard(&event.client_ip, "");
+        let mut buckets = self.throttle_pace[sh].lock();
+        let (tokens, last) = buckets.get(&event.client_ip).copied().unwrap_or((capacity, event.ts));
+        let mut tokens = (tokens + (event.ts - last).max(0.0) * pace / 60.0).min(capacity);
+        if tokens >= 1.0 {
+            tokens -= 1.0;
+            *enforced = DecisionTier::Allow;
+            explain.override_msg = Some(format!(
+                "throttle paced to {pace:.0}/min: no attack evidence from this client, request within its budget"
+            ));
+        }
+        buckets.put(event.client_ip.clone(), (tokens, event.ts));
+    }
+
+    /// Attack weight (0-5) of one request, remembered in the client's burst window and used
+    /// by earned trust. Trusted clients always get 0. Only attack
+    /// evidence counts: the payload model and hard protocol findings (static rules, smuggling,
+    /// body limits). Soft protocol scores measure novelty (an unseen header, a rare route), not
+    /// attack: counting them let one harmless login header void the partner exemption of the
+    /// IDOR rule and throttle a registry sync.
+    fn compute_attack_signal(&self, event: &RequestEvent, payload_score: f64, hard_p: f64) -> i32 {
         if event.client_kind.is_trusted() {
             return 0;
         }
         let cfg = self.cfg.load();
-        let nat = payload_score.max(hard_p).max(soft_p);
+        let nat = payload_score.max(hard_p);
         if nat >= cfg.alert_score_threshold {
             5
         } else if nat >= cfg.watch_score_threshold {
             4
-        } else if payload_score >= 0.17 || soft_p >= cfg.watch_score_threshold {
+        } else if payload_score >= 0.17 {
             3
         } else {
             0
@@ -679,6 +727,8 @@ impl MtawafPipeline {
             self.protocol_engine
                 .score_request(event, &hm, pre.payload_score, pre.decompressed_ok)
         };
+        // Attack evidence in the request itself (body size excluded), for campaign memory.
+        let content_ev = pre.payload_score.max(hard_p);
         let mut waf_body_sc = 0.0;
         if !pre.body_limit_reasons.is_empty() {
             let (wb, st) = Self::split_body_limit_reasons(&pre.body_limit_reasons);
@@ -687,7 +737,7 @@ impl MtawafPipeline {
             proto_reasons.extend(pre.body_limit_reasons);
         }
 
-        let attack_signal = self.compute_attack_signal(event, pre.payload_score, hard_p, soft_p);
+        let attack_signal = self.compute_attack_signal(event, pre.payload_score, hard_p);
         event.last_had_env_dev = Some(had_env_dev);
         event.last_attack_signal = Some(attack_signal);
         if !event.request_id.is_empty() {
@@ -697,7 +747,10 @@ impl MtawafPipeline {
 
         let (q_score, q_reasons) = self.active_defense.check_quarantine(event);
         let (c_score, c_reasons) = self.active_defense.check_canary_request(event);
-        let (cm_hard, cm_soft, cm_reasons) = self.active_defense.check_cohort_mitigation(event);
+        let (cm_hard, cm_soft, mut cm_reasons) = self.active_defense.check_cohort_mitigation(event);
+        let (cf_score, cf_reasons) = self.active_defense.check_campaign(event, attack_signal);
+        let cm_hard = cm_hard.max(cf_score);
+        cm_reasons.extend(cf_reasons);
         let ad_score = q_score.max(c_score);
         let (cap_score, cap_reasons) = self.capability_tracker.score_request(event);
 
@@ -753,6 +806,10 @@ impl MtawafPipeline {
             ));
             intended = DecisionTier::Allow;
             enforced = DecisionTier::Allow;
+        }
+        self.pace_throttle(event, &eff_cfg, attack_signal, &mut enforced, &mut explain);
+        if enforced == DecisionTier::Block && content_ev >= eff_cfg.block_score_threshold {
+            self.active_defense.mark_campaign(event);
         }
 
         let snap = DecisionSnapshot {
@@ -1108,13 +1165,15 @@ impl MtawafPipeline {
                 .score_request(event, &hm, pre.payload_score, pre.decompressed_ok)
         };
         let mut waf_body_sc = 0.0;
+        let content_ev = pre.payload_score.max(hard_p_req);
         if !pre.body_limit_reasons.is_empty() {
             let (wb, st) = Self::split_body_limit_reasons(&pre.body_limit_reasons);
             waf_body_sc = wb;
             hard_p_req = hard_p_req.max(st);
             proto_req_reasons.extend(pre.body_limit_reasons);
         }
-        let mut attack_signal = self.compute_attack_signal(event, pre.payload_score, hard_p_req, soft_p_req);
+        let mut attack_signal = self.compute_attack_signal(event, pre.payload_score, hard_p_req);
+        let content_signal = attack_signal;
         if attack_signal == 0
             && !event.client_kind.is_trusted()
             && matches!(event.status, 401 | 403 | 404)
@@ -1150,7 +1209,10 @@ impl MtawafPipeline {
         let soft_p = soft_p_req.max(soft_p_resp);
         let (q_score, q_reasons) = self.active_defense.check_quarantine(event);
         let (c_score, c_reasons) = self.active_defense.check_canary_request(event);
-        let (cm_hard, cm_soft, cm_reasons) = self.active_defense.check_cohort_mitigation(event);
+        let (cm_hard, cm_soft, mut cm_reasons) = self.active_defense.check_cohort_mitigation(event);
+        let (cf_score, cf_reasons) = self.active_defense.check_campaign(event, content_signal);
+        let cm_hard = cm_hard.max(cf_score);
+        cm_reasons.extend(cf_reasons);
         let had_bad = pre.payload_score >= base_cfg.alert_score_threshold
             || burst_score >= base_cfg.alert_score_threshold
             || hard_p >= base_cfg.alert_score_threshold;
@@ -1205,6 +1267,10 @@ impl MtawafPipeline {
             ));
             intended = DecisionTier::Allow;
             enforced = DecisionTier::Allow;
+        }
+        self.pace_throttle(event, &eff_cfg, attack_signal, &mut enforced, &mut explain);
+        if enforced == DecisionTier::Block && content_ev >= eff_cfg.block_score_threshold {
+            self.active_defense.mark_campaign(event);
         }
 
         let snap = DecisionSnapshot {
@@ -1366,6 +1432,7 @@ impl MtawafPipeline {
     }
 
     pub fn reload_config(&self, new_cfg: PolicyConfig) -> Result<(), String> {
+        let probe_patterns = crate::protocol::static_probe_patterns_from_yaml(new_cfg.protocol.as_ref())?;
         self.active_defense
             .reconfigure_yaml(new_cfg.active_defense.as_ref(), Some(&self.db))?;
 
@@ -1376,6 +1443,7 @@ impl MtawafPipeline {
 
         self.body_limits
             .store(Arc::new(BodyLimits::from_yaml(new_cfg.body_limits.as_ref())));
+        self.protocol_engine.set_static_probe_patterns(probe_patterns);
 
         let nets: Vec<IpNet> = new_cfg
             .internal_cidrs
@@ -1509,6 +1577,7 @@ mtawaf_active_defense_pow_passed_total {}\n\
 mtawaf_cohort_campaigns_detected_total {}\n\
 mtawaf_cohort_mitigations_activated_total {}\n\
 mtawaf_cohort_mitigations_hits_total {}\n\
+mtawaf_campaign_fingerprint_hits_total {}\n\
 mtawaf_backtest_evals_total {}\n\
 mtawaf_backtest_narrowed_total {}\n\
 mtawaf_backtest_rejected_total {}\n\
@@ -1526,6 +1595,7 @@ mtawaf_summarizer_briefs_total {}\n",
             self.cohort_engine.campaigns_detected_total.load(Ordering::Relaxed),
             self.active_defense.cohort_mitigations_activated_total.load(Ordering::Relaxed),
             self.active_defense.cohort_mitigations_hits_total.load(Ordering::Relaxed),
+            self.active_defense.campaign_hits_total.load(Ordering::Relaxed),
             self.backtest_gate.evals_total.load(Ordering::Relaxed),
             self.backtest_gate.narrowed_total.load(Ordering::Relaxed),
             self.backtest_gate.rejected_total.load(Ordering::Relaxed),

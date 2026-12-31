@@ -117,6 +117,27 @@ _NATIVE_SCANNER_UA_RE = re.compile(
 _NATIVE_STATIC_URI_RE = re.compile(
     r"(?i)(?:/etc/(?:passwd|shadow|sudoers|my\.cnf)|/proc/self|/\.env(?:\.[a-z0-9._-]+)?(?:$|[/?#;])|/\.(?:git|svn|hg|bzr)(?:/|$|[?#;])|/\.(?:aws|ssh|kube|docker|gnupg)/|/\.(?:netrc|npmrc|pypirc|pgpass|bash_history|htaccess|htpasswd)(?:$|[/?#;])|(?:^|/)(?:web-inf|meta-inf)(?:/|$|[?#;])|(?:^|/)(?:c99|r57|shell|eval-stdin)\.php(?:$|[/?#;])|vendor/phpunit|(?:^|/)(?:docker-compose(?:\.[a-z0-9._-]+)?\.ya?ml|sftp-config\.json|wp-config\.php(?:\.[a-z0-9_~-]+)?|appsettings(?:\.[a-z0-9._-]+)?\.json|local\.settings\.json|id_rsa|id_ed25519|server\.key)(?:$|[/?#;])|(?:^|/)[a-z0-9_.-]+\.(?:php|jsp|asp|aspx|env|ini|cfg|conf|ya?ml)\.(?:bak|old|orig|save|swp|tmp)(?:$|[/?#;])|(?:^|/)(?:dump|backup|db|database)\.(?:sql|sql\.gz|bak)(?:$|[/?#;])|%c0%af|%e0%80%af|%c0%ae|%e0%80%ae)"
 )
+# Paths that only probes ask for, whatever runs behind mtawaf; matched on the path only. Paths that
+# are probes only where a product is absent (WordPress, Movable Type, VPN portals) belong in
+# protocol.static_probe_patterns.
+_NATIVE_STATIC_PROBE_PATH_RE = re.compile(
+    r"(?i)(?:phpinfo|/actuator/(?:env|heapdump|configprops|beans|mappings|threaddump|jolokia|gateway|loggers|httptrace|logfile)(?:$|[/;])|/jolokia(?:$|[/;])|/_profiler/(?:phpinfo|open)(?:$|[/;])|/server-status(?:\.php)?(?:$|[/;])|/\.ds_store(?:$|[/;])|/boaform/|/hnap1(?:$|[/;])|/cgi-bin/luci(?:$|[/;]))"
+)
+
+
+def compile_static_probe_patterns(patterns: list[str] | None) -> "re.Pattern[str] | None":
+    """protocol.static_probe_patterns (regular expressions, case-insensitive, on the path) as one pattern."""
+    pats = [str(p) for p in (patterns or [])]
+    if not pats:
+        return None
+    for p in pats:
+        try:
+            re.compile(p)
+        except re.error as e:
+            raise ValueError(f"protocol.static_probe_patterns: invalid pattern {p!r}: {e}") from e
+    return re.compile("(?i)" + "|".join(f"(?:{p})" for p in pats))
+
+
 _STATIC_BR_ENC_RE = re.compile(r"(?i)(?:^|,)\s*br\s*(?:,|$)")
 _ENCODED_HDR_CRLF_RE = re.compile(
     r"(?i)(?:%(?:25)?0[ad]\s*(?:set-cookie|location|content-length|content-type|transfer-encoding|refresh|access-control-allow-[a-z-]+|content-security-policy|cache-control|content-disposition|www-authenticate|pragma|bcc|cc|reply-to|http/1\.[01]|x-[a-z0-9-]+\s*:)|%(?:25)?0d%(?:25)?0a%(?:25)?0d%(?:25)?0a\s*(?:<|%3c|http/)|%(?:e5%98%8[ad]|ef%bc%8[da]|c4%8[da]))"
@@ -154,6 +175,7 @@ class ProtocolEnvelopeEngine:
         cfg = cfg or {}
         self.enabled = bool(cfg.get("enabled", True))
         self.static_guards = bool(cfg.get("static_guards", True))
+        self.static_probe_patterns = compile_static_probe_patterns(cfg.get("static_probe_patterns"))
         self.block_br_encoding = bool(cfg.get("block_br_encoding", False))
         self.max_decompressed_bytes = int(cfg.get("max_decompressed_bytes", 65_536))
         self.min_host_events = int(cfg.get("min_host_events_for_envelope", 200))
@@ -306,6 +328,24 @@ class ProtocolEnvelopeEngine:
                         detail=f"Static DMZ sensitive/probe path blocked: {safe_log_snippet(m_su.group(0), 80)}",
                         sample=safe_log_snippet(raw_uri, 160),
                         evidence={"kind": "static_uri", "matched": safe_log_snippet(m_su.group(0), 80)},
+                    )
+                ], False
+            probe = None
+            if (m_pp := _NATIVE_STATIC_PROBE_PATH_RE.search(p)) is not None:
+                probe = ("builtin", m_pp.group(0))
+            elif self.static_probe_patterns is not None and (m_cp := self.static_probe_patterns.search(p)) is not None:
+                probe = ("config", m_cp.group(0))
+            if probe is not None:
+                source, matched = probe
+                ms = safe_log_snippet(matched, 80)
+                return 0.98, 0.0, [
+                    Reason(
+                        engine="protocol",
+                        code="STATIC_PROBE_BLOCK",
+                        score=0.98,
+                        detail=f"Static probe path blocked ({source}): {ms}",
+                        sample=safe_log_snippet(raw_uri, 160),
+                        evidence={"kind": "static_probe_path", "source": source, "matched": ms},
                     )
                 ], False
 

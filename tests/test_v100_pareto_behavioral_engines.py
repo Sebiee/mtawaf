@@ -527,9 +527,10 @@ def test_pareto_burst_abuse_sparse_partner_idor_and_503_immunity() -> None:
                 status=200,
             )
             dp_i, dr_i = _both_process(py, rs, ev_seq)
-            if dp_i.tier == DecisionTier.THROTTLE and "IDOR_ENUMERATION" in {r.code for r in dp_i.reasons}:
+            # Detected as a throttle; enforcement is paced (no attack evidence), see test_throttle_pacing.py.
+            if dp_i.intended_tier == DecisionTier.THROTTLE and "IDOR_ENUMERATION" in {r.code for r in dp_i.reasons}:
                 py_idor = True
-            if dr_i["tier"] == "throttle" and "IDOR_ENUMERATION" in {r["code"] for r in dr_i["reasons"]}:
+            if dr_i["intended_tier"] == "throttle" and "IDOR_ENUMERATION" in {r["code"] for r in dr_i["reasons"]}:
                 rs_idor = True
         assert py_idor and rs_idor
 
@@ -544,7 +545,7 @@ def test_pareto_burst_abuse_sparse_partner_idor_and_503_immunity() -> None:
                 status=500,
             )
             dp_c, dr_c = _both_process(py, rs, ev_500)
-        assert dp_c.tier == DecisionTier.THROTTLE and dr_c["tier"] == "throttle"
+        assert dp_c.intended_tier == DecisionTier.THROTTLE and dr_c["intended_tier"] == "throttle"
         assert "UPSTREAM_CRASH_5XX_BURST" in {r.code for r in dp_c.reasons}
         assert "UPSTREAM_CRASH_5XX_BURST" in {r["code"] for r in dr_c["reasons"]}
     finally:

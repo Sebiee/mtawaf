@@ -109,6 +109,36 @@ static NATIVE_STATIC_URI_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:/etc/(?:passwd|shadow|sudoers|my\.cnf)|/proc/self|/\.env(?:\.[a-z0-9._-]+)?(?:$|[/?#;])|/\.(?:git|svn|hg|bzr)(?:/|$|[?#;])|/\.(?:aws|ssh|kube|docker|gnupg)/|/\.(?:netrc|npmrc|pypirc|pgpass|bash_history|htaccess|htpasswd)(?:$|[/?#;])|(?:^|/)(?:web-inf|meta-inf)(?:/|$|[?#;])|(?:^|/)(?:c99|r57|shell|eval-stdin)\.php(?:$|[/?#;])|vendor/phpunit|(?:^|/)(?:docker-compose(?:\.[a-z0-9._-]+)?\.ya?ml|sftp-config\.json|wp-config\.php(?:\.[a-z0-9_~-]+)?|appsettings(?:\.[a-z0-9._-]+)?\.json|local\.settings\.json|id_rsa|id_ed25519|server\.key)(?:$|[/?#;])|(?:^|/)[a-z0-9_.-]+\.(?:php|jsp|asp|aspx|env|ini|cfg|conf|ya?ml)\.(?:bak|old|orig|save|swp|tmp)(?:$|[/?#;])|(?:^|/)(?:dump|backup|db|database)\.(?:sql|sql\.gz|bak)(?:$|[/?#;])|%c0%af|%e0%80%af|%c0%ae|%e0%80%ae)")
         .unwrap()
 });
+/// Paths that only probes ask for, whatever runs behind mtawaf: phpinfo pages, sensitive Spring
+/// actuator endpoints, Jolokia, the Symfony profiler, Apache server-status, .DS_Store, router
+/// exploits. Matched on the path only. Paths that are probes only where a product is absent
+/// (WordPress, Movable Type, VPN portals) belong in `protocol.static_probe_patterns`.
+static NATIVE_STATIC_PROBE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:phpinfo|/actuator/(?:env|heapdump|configprops|beans|mappings|threaddump|jolokia|gateway|loggers|httptrace|logfile)(?:$|[/;])|/jolokia(?:$|[/;])|/_profiler/(?:phpinfo|open)(?:$|[/;])|/server-status(?:\.php)?(?:$|[/;])|/\.ds_store(?:$|[/;])|/boaform/|/hnap1(?:$|[/;])|/cgi-bin/luci(?:$|[/;]))")
+        .unwrap()
+});
+
+/// Compiles `protocol.static_probe_patterns` (regular expressions, matched case-insensitively
+/// on the request path) into one expression. An empty list gives `None`.
+pub fn compile_static_probe_patterns(patterns: &[String]) -> Result<Option<Regex>, String> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    for p in patterns {
+        Regex::new(p).map_err(|e| format!("protocol.static_probe_patterns: invalid pattern {p:?}: {e}"))?;
+    }
+    let joined = patterns.iter().map(|p| format!("(?:{p})")).collect::<Vec<_>>().join("|");
+    Regex::new(&format!("(?i){joined}"))
+        .map(Some)
+        .map_err(|e| format!("protocol.static_probe_patterns: {e}"))
+}
+
+/// The configured probe patterns of a `protocol` config section, compiled.
+pub fn static_probe_patterns_from_yaml(val: Option<&serde_yaml::Value>) -> Result<Option<Regex>, String> {
+    let c: ProtocolConfigSerde = parse_yaml_section(val);
+    compile_static_probe_patterns(&c.static_probe_patterns)
+}
+
 static STATIC_BR_ENC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|,)\s*br\s*(?:,|$)").unwrap());
 static ENCODED_HDR_CRLF_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -223,6 +253,8 @@ pub struct ProtocolEnvelopeEngine {
     pub min_host_clients: usize,
     pub min_host_span_sec: f64,
     pub sensitive_patterns: Vec<String>,
+    /// `protocol.static_probe_patterns`, swapped on config reload.
+    pub static_probe_patterns: std::sync::Arc<arc_swap::ArcSwap<Option<Regex>>>,
 }
 
 impl Default for ProtocolEnvelopeEngine {
@@ -277,6 +309,7 @@ struct ProtocolConfigSerde {
     min_host_clients_for_envelope: usize,
     min_host_span_sec_for_envelope: f64,
     sensitive_route_patterns: Option<Vec<String>>,
+    static_probe_patterns: Vec<String>,
 }
 
 impl Default for ProtocolConfigSerde {
@@ -290,6 +323,7 @@ impl Default for ProtocolConfigSerde {
             min_host_clients_for_envelope: 5,
             min_host_span_sec_for_envelope: 900.0,
             sensitive_route_patterns: None,
+            static_probe_patterns: Vec::new(),
         }
     }
 }
@@ -317,7 +351,14 @@ impl ProtocolEnvelopeEngine {
             min_host_clients: c.min_host_clients_for_envelope,
             min_host_span_sec: c.min_host_span_sec_for_envelope,
             sensitive_patterns: sens,
+            static_probe_patterns: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
+                compile_static_probe_patterns(&c.static_probe_patterns).ok().flatten(),
+            )),
         }
+    }
+
+    pub fn set_static_probe_patterns(&self, re: Option<Regex>) {
+        self.static_probe_patterns.store(std::sync::Arc::new(re));
     }
 
     pub fn from_yaml(val: Option<&serde_yaml::Value>) -> Self {
@@ -514,6 +555,37 @@ impl ProtocolEnvelopeEngine {
                         "STATIC_PROBE_BLOCK",
                         0.98,
                         format!("Static DMZ sensitive/probe path blocked: {ms}"),
+                        safe_log_snippet(&raw_uri, 160),
+                        ev,
+                    )],
+                    false,
+                );
+            }
+            let configured = self.static_probe_patterns.load();
+            let probe = NATIVE_STATIC_PROBE_PATH_RE
+                .find(p)
+                .map(|m| ("builtin", m.as_str().to_string()))
+                .or_else(|| {
+                    configured
+                        .as_ref()
+                        .as_ref()
+                        .and_then(|re| re.find(p))
+                        .map(|m| ("config", m.as_str().to_string()))
+                });
+            if let Some((source, matched)) = probe {
+                let ms = safe_log_snippet(&matched, 80);
+                let mut ev = Map::new();
+                ev.insert("kind".into(), Value::String("static_probe_path".into()));
+                ev.insert("source".into(), Value::String(source.into()));
+                ev.insert("matched".into(), Value::String(ms.clone()));
+                return (
+                    0.98,
+                    0.0,
+                    vec![Reason::new(
+                        "protocol",
+                        "STATIC_PROBE_BLOCK",
+                        0.98,
+                        format!("Static probe path blocked ({source}): {ms}"),
                         safe_log_snippet(&raw_uri, 160),
                         ev,
                     )],

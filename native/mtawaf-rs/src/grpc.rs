@@ -736,7 +736,7 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
                 encode_immediate_response(
                     429,
                     b"Too Many Requests",
-                    &[("x-mtawaf-tier", "throttle"), ("x-mtawaf-risk", &risk_s)],
+                    &[("x-mtawaf-tier", "throttle"), ("x-mtawaf-risk", &risk_s), ("retry-after", "60")],
                 ),
                 true,
             );

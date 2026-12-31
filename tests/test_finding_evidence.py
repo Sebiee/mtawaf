@@ -93,8 +93,22 @@ def test_explain_names_the_rule_driver_and_threshold():
 def test_explain_records_the_internal_cap():
     cfg = PolicyConfig(shadow_mode=False)
     ex: dict = {}
+    _, intended, _ = combine_decision(cfg, _ev("internal"), burst_score=0.75, ueba_score=0.0,
+                                      payload_score=0.0, reasons=[], explain=ex)
+    assert intended == DecisionTier.ALERT
+    assert ex["rule"] == "burst_ge_throttle" and ex["driver"] == "burst_abuse" and ex["rule_tier"] == "throttle"
+    assert ex["cap"] == "internal_capped_at_alert"
+
+
+def test_internal_client_is_blocked_on_attack_evidence():
+    cfg = PolicyConfig(shadow_mode=False)
+    ex: dict = {}
     _, intended, _ = combine_decision(cfg, _ev("internal"), burst_score=0.0, ueba_score=0.0,
                                       payload_score=0.95, reasons=[], explain=ex)
-    assert intended == DecisionTier.ALERT
-    assert ex["rule"] == "exploit_ge_block" and ex["driver"] == "payload_ml" and ex["rule_tier"] == "block"
-    assert ex["cap"] == "internal_capped_at_alert"
+    assert intended == DecisionTier.BLOCK
+    assert ex["rule"] == "exploit_ge_block" and ex["driver"] == "payload_ml" and not ex.get("cap")
+    # Below the block threshold the evidence is not strong enough: capped as before.
+    ex2: dict = {}
+    _, intended2, _ = combine_decision(cfg, _ev("internal"), burst_score=0.0, ueba_score=0.0,
+                                       payload_score=0.75, reasons=[], explain=ex2)
+    assert intended2 == DecisionTier.ALERT and ex2["cap"] == "internal_capped_at_alert"

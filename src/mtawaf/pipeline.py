@@ -16,7 +16,7 @@ from mtawaf.engines.cohort import CohortCampaignEngine
 from mtawaf.engines.body_limits import BodyLimitsEngine
 from mtawaf.engines.burst_abuse import ATTACK_HIT_SCORE, BurstAbuseTracker, RouteBaselineStore
 from mtawaf.engines.payload_ml import _UNSET as _PAYLOAD_MODEL_UNSET, PayloadMlEngine
-from mtawaf.engines.protocol import ProtocolEnvelopeEngine
+from mtawaf.engines.protocol import ProtocolEnvelopeEngine, compile_static_probe_patterns
 from mtawaf.engines.ueba import UebaEngine, UebaStore
 from mtawaf.geo import DEFAULT_VPN_DC_ASNS, GeoResolver, MaxMindGeoResolver, StaticGeoResolver
 from mtawaf.normalizer import decompress_bounded, extract_bearer_principal, is_opaque_high_entropy_id, is_static_asset, normalize_route
@@ -74,6 +74,7 @@ class MtawafPipeline:
         self.cohort_engine = CohortCampaignEngine(self.cfg.cohort)
         self.summarizer = AsyncCampaignSummarizer(self.cfg.summarizer)
         self._earned_regular: OrderedDict[tuple[str, str], list[int]] = OrderedDict()
+        self._throttle_pace: OrderedDict[str, tuple[float, float]] = OrderedDict()
         if not self.ueba_engine.store._is_memory:
             raw_ring = self.ueba_engine.store.get_kv("backtest_ring_v1")
             if raw_ring:
@@ -332,22 +333,57 @@ class MtawafPipeline:
                 static_sc = max(static_sc, sc)
         return waf_body_sc, static_sc
 
+    def _pace_throttle(
+        self,
+        event: RequestEvent,
+        cfg: PolicyConfig,
+        attack_signal: int,
+        enforced: DecisionTier,
+        explain: dict[str, Any],
+    ) -> DecisionTier:
+        """A throttle on behavioral grounds only paces the client instead of refusing everything:
+        when neither this request nor the client's long window holds attack evidence, up to
+        `policy.throttle_pace_per_min` requests a minute pass and only the rest get 429."""
+        pace = float(cfg.throttle_pace_per_min)
+        if enforced != DecisionTier.THROTTLE or pace <= 0.0 or attack_signal > 0:
+            return enforced
+        if self.burst_tracker.recent_attack_count(event.client_ip, float(event.ts)) > 0:
+            return enforced
+        # The bucket holds 10 seconds of pace: a client at or below the pace never runs dry, a
+        # faster one gets only a short burst before 429s.
+        capacity = max(1.0, pace / 6.0)
+        tokens, last = self._throttle_pace.get(event.client_ip, (capacity, float(event.ts)))
+        tokens = min(capacity, tokens + max(0.0, float(event.ts) - last) * pace / 60.0)
+        if tokens >= 1.0:
+            tokens -= 1.0
+            enforced = DecisionTier.ALLOW
+            explain["override"] = (
+                f"throttle paced to {pace:.0f}/min: no attack evidence from this client, request within its budget"
+            )
+        self._throttle_pace[event.client_ip] = (tokens, float(event.ts))
+        self._throttle_pace.move_to_end(event.client_ip)
+        if len(self._throttle_pace) > 50_000:
+            self._throttle_pace.popitem(last=False)
+        return enforced
+
     def _compute_attack_signal(
         self,
         event: RequestEvent,
         *,
         payload_score: float,
         hard_p: float = 0.0,
-        soft_p: float = 0.0,
     ) -> int:
-        """How strongly this request looked like an attack (0-5), for the client's burst window and trust."""
+        """How strongly this request looked like an attack (0-5), for the client's burst window and trust.
+
+        Only attack evidence counts: the payload model and hard protocol findings. Soft protocol
+        scores measure novelty (an unseen header, a rare route), not attack."""
         if event.client_kind not in ("internal", "regular"):
-            nat = max(payload_score, hard_p, soft_p)
+            nat = max(payload_score, hard_p)
             if nat >= self.cfg.alert_score_threshold:
                 return 5
             if nat >= self.cfg.watch_score_threshold:
                 return 4
-            if payload_score >= 0.17 or soft_p >= self.cfg.watch_score_threshold:
+            if payload_score >= 0.17:
                 return 3
         return 0
 
@@ -364,6 +400,9 @@ class MtawafPipeline:
         self._internal_nets = [ipaddress.ip_network(c, strict=False) for c in new_cfg.internal_cidrs]
         self._internal_ip_cache.clear()
         self.body_limits.reconfigure(new_cfg.body_limits)
+        self.protocol_engine.static_probe_patterns = compile_static_probe_patterns(
+            (new_cfg.protocol or {}).get("static_probe_patterns")
+        )
         self.active_defense.reconfigure(new_cfg.active_defense, kv=self.ueba_engine.store)
         self.payload_engine.reconfigure(
             new_cfg.payload_ml,
@@ -438,6 +477,8 @@ class MtawafPipeline:
             payload_score=payload_score,
             decompressed_ok=dec_ok,
         )
+        # Attack evidence in the request itself (body size excluded), for campaign memory.
+        content_ev = max(payload_score, hard_p)
         waf_body_sc = 0.0
         if body_rs:
             proto_reasons = proto_reasons + body_rs
@@ -451,13 +492,15 @@ class MtawafPipeline:
             event,
             payload_score=payload_score,
             hard_p=hard_p,
-            soft_p=soft_p,
         )
         if len(self._req_attack_signal) > 4096:
             self._req_attack_signal.popitem(last=False)
         q_score, q_reasons = self.active_defense.check_quarantine(event)
         c_score, c_reasons = self.active_defense.check_canary_request(event)
         cm_hard, cm_soft, cm_reasons = self.active_defense.check_cohort_mitigation(event)
+        cf_score, cf_reasons = self.active_defense.check_campaign(event, int(self._req_attack_signal.get(req_key, 0) or 0))
+        cm_hard = max(cm_hard, cf_score)
+        cm_reasons = cm_reasons + cf_reasons
         ad_score = max(q_score, c_score)
         cap_score, cap_reasons = self.capability_tracker.score_request(event)
 
@@ -495,6 +538,9 @@ class MtawafPipeline:
             explain["override"] = f"{intended.value} lifted to allow: valid step-up clearance"
             intended = DecisionTier.ALLOW
             enforced = DecisionTier.ALLOW
+        enforced = self._pace_throttle(event, eff_cfg, int(self._req_attack_signal.get(event.request_id or str(id(event)), 0) or 0), enforced, explain)
+        if enforced == DecisionTier.BLOCK and content_ev >= eff_cfg.block_score_threshold:
+            self.active_defense.mark_campaign(event)
 
         self.decision_history.record(
             DecisionSnapshot(
@@ -816,6 +862,7 @@ class MtawafPipeline:
             payload_score=payload_score,
             decompressed_ok=dec_ok,
         )
+        content_ev = max(payload_score, hard_p_req)
         waf_body_sc = 0.0
         if body_rs:
             proto_req_reasons = proto_req_reasons + body_rs
@@ -825,8 +872,8 @@ class MtawafPipeline:
             event,
             payload_score=payload_score,
             hard_p=hard_p_req,
-            soft_p=soft_p_req,
         )
+        content_signal = attack_signal
         if (
             attack_signal == 0
             and event.client_kind not in ("internal", "regular")
@@ -862,6 +909,9 @@ class MtawafPipeline:
         q_score, q_reasons = self.active_defense.check_quarantine(event)
         c_score, c_reasons = self.active_defense.check_canary_request(event)
         cm_hard, cm_soft, cm_reasons = self.active_defense.check_cohort_mitigation(event)
+        cf_score, cf_reasons = self.active_defense.check_campaign(event, int(content_signal))
+        cm_hard = max(cm_hard, cf_score)
+        cm_reasons = cm_reasons + cf_reasons
         had_bad = bool(
             payload_score >= self.cfg.alert_score_threshold
             or burst_score >= self.cfg.alert_score_threshold
@@ -915,6 +965,9 @@ class MtawafPipeline:
             explain["override"] = f"{intended.value} lifted to allow: valid step-up clearance"
             intended = DecisionTier.ALLOW
             enforced = DecisionTier.ALLOW
+        enforced = self._pace_throttle(event, eff_cfg, int(attack_signal or 0), enforced, explain)
+        if enforced == DecisionTier.BLOCK and content_ev >= eff_cfg.block_score_threshold:
+            self.active_defense.mark_campaign(event)
 
         self.decision_history.record(
             DecisionSnapshot(
@@ -1153,6 +1206,7 @@ class MtawafPipeline:
             f"mtawaf_cohort_campaigns_detected_total {self.cohort_engine.campaigns_detected_total}",
             f"mtawaf_cohort_mitigations_activated_total {self.active_defense.cohort_mitigations_activated_total}",
             f"mtawaf_cohort_mitigations_hits_total {self.active_defense.cohort_mitigations_hits_total}",
+            f"mtawaf_campaign_fingerprint_hits_total {self.active_defense.campaign_hits_total}",
             f"mtawaf_backtest_evals_total {self.backtest_gate.evals_total}",
             f"mtawaf_backtest_narrowed_total {self.backtest_gate.narrowed_total}",
             f"mtawaf_backtest_rejected_total {self.backtest_gate.rejected_total}",

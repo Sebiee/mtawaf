@@ -376,6 +376,14 @@ class BurstAbuseTracker:
         w.evict_before(now_ts - self.long_win)
         return len({e[3] for e in w.events if e[2] == route and e[3]})
 
+    def recent_attack_count(self, ip: str, now_ts: float) -> int:
+        """Requests with attack evidence from this client within the long window."""
+        w = self._by_ip.get(ip)
+        if w is None:
+            return 0
+        w.evict_before(now_ts - self.long_win)
+        return w.n_attack
+
     def has_route_creation(self, ip: str, route: str, now_ts: float) -> bool:
         w = self._by_ip.get(ip)
         if w is None:

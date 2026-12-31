@@ -167,7 +167,11 @@ def test_differential_payload_sqli_and_ssrf_block() -> None:
 
 
 def test_differential_burst_abuse_detectors() -> None:
-    py, rs = _pair({"burst_abuse": {"fuzz_404_threshold": 10, "stuffing_401_threshold": 6, "crash_5xx_threshold": 4}})
+    # Pace 0: every throttled request is refused, so both engines' detectors are compared directly.
+    py, rs = _pair({
+        "policy": {"throttle_pace_per_min": 0},
+        "burst_abuse": {"fuzz_404_threshold": 10, "stuffing_401_threshold": 6, "crash_5xx_threshold": 4},
+    })
     try:
         t0 = 1_760_000_000.0
         # 404 fuzzing flood across distinct paths

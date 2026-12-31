@@ -232,6 +232,7 @@ pub const CAPABILITY_KEYS: &[&str] = &[
 
 const VALID_EXCEPTION_ACTIONS: &[&str] = &["suppress_reasons", "downgrade_to_watch", "allow"];
 const PROFILE_CACHE_MAX: usize = 4096;
+pub const DEFAULT_THROTTLE_PACE_PER_MIN: f64 = 30.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PresetDef {
@@ -701,6 +702,9 @@ pub struct PolicyConfig {
     pub alert_score_threshold: f64,
     pub watch_score_threshold: f64,
     pub allow_single_ueba_block: bool,
+    /// Requests per minute a throttled client without attack evidence may still send (0 = every
+    /// throttled request gets 429, as before v0.10.1).
+    pub throttle_pace_per_min: f64,
     profile_cache: Mutex<LruCache<(String, String, String), Box<PolicyConfig>>>,
 }
 
@@ -738,6 +742,7 @@ impl Clone for PolicyConfig {
             alert_score_threshold: self.alert_score_threshold,
             watch_score_threshold: self.watch_score_threshold,
             allow_single_ueba_block: self.allow_single_ueba_block,
+            throttle_pace_per_min: self.throttle_pace_per_min,
             profile_cache: Mutex::new(LruCache::new(NonZeroUsize::new(PROFILE_CACHE_MAX).unwrap())),
         }
     }
@@ -777,6 +782,7 @@ impl Default for PolicyConfig {
             alert_score_threshold: 0.38,
             watch_score_threshold: 0.22,
             allow_single_ueba_block: false,
+            throttle_pace_per_min: DEFAULT_THROTTLE_PACE_PER_MIN,
             profile_cache: Mutex::new(LruCache::new(NonZeroUsize::new(PROFILE_CACHE_MAX).unwrap())),
         }
     }
@@ -793,6 +799,10 @@ impl PolicyConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        crate::protocol::static_probe_patterns_from_yaml(self.protocol.as_ref())?;
+        if !(self.throttle_pace_per_min >= 0.0 && self.throttle_pace_per_min <= 6000.0) {
+            return Err(format!("policy.throttle_pace_per_min must be 0..6000, got {}", self.throttle_pace_per_min));
+        }
         let (w, a, s, t, b) = (
             self.watch_score_threshold,
             self.alert_score_threshold,
@@ -1048,6 +1058,7 @@ impl PolicyConfig {
             allow_single_ueba_block: pget("allow_single_ueba_block")
                 .and_then(|v| v.as_bool())
                 .unwrap_or_else(|| pdef.map_or(false, |p| p.allow_single_ueba_block)),
+            throttle_pace_per_min: pf("throttle_pace_per_min", DEFAULT_THROTTLE_PACE_PER_MIN),
             profile_cache: Mutex::new(LruCache::new(NonZeroUsize::new(PROFILE_CACHE_MAX).unwrap())),
         };
         cfg.validate()?;
@@ -1377,6 +1388,7 @@ fn eval_tier_tree(
     capability_score: f64,
     active_defense_score: f64,
     soft_active_defense_score: f64,
+    content_evidence: f64,
 ) -> (DecisionTier, &'static str, &'static str, f64, Option<f64>, &'static str, DecisionTier, f64, [(&'static str, f64); 8]) {
     let risk_score = burst_score
         .max(ueba_score)
@@ -1458,8 +1470,15 @@ fn eval_tier_tree(
 
     let mut cap = "";
     let before_cap = intended;
+    // Internal networks are capped for behavioral and inferred reasons (bursts, UEBA, novelty,
+    // capability, active defense): our own tools and CI look odd there. Attack evidence in the
+    // request itself (payload model, static rules, hard protocol findings, not body size) at the
+    // block threshold blocks internal clients too: an internal address is a trusted network,
+    // not a trusted request.
     if event.client_kind == ClientKind::Internal {
-        if matches!(intended, DecisionTier::Block | DecisionTier::Throttle) {
+        if matches!(intended, DecisionTier::Block | DecisionTier::Throttle)
+            && content_evidence < cfg.block_score_threshold
+        {
             intended = DecisionTier::Alert;
             cap = "internal_capped_at_alert";
         }
@@ -1529,6 +1548,7 @@ pub fn combine_decision(
             capability_score,
             active_defense_score.max(cohort_score),
             soft_active_defense_score.max(soft_cohort_score),
+            payload_score.max(protocol_score),
         );
         intended = res.0;
         rule = res.1;
@@ -1600,7 +1620,10 @@ pub fn combine_decision(
                 0.0
             })
             .max(if ok(K::Cohort) { soft_cohort_score } else { 0.0 });
-            (b_sc, u_sc, p_sc, pr_sc, spr_sc, cap_sc, ad_sc, sad_sc)
+            let content_sc = p_sc
+                .max(if ok(K::Protocol) { pure_proto_score } else { 0.0 })
+                .max(sr_sc);
+            (b_sc, u_sc, p_sc, pr_sc, spr_sc, cap_sc, ad_sc, sad_sc, content_sc)
         };
 
         let ia = project(true, true);
@@ -1617,6 +1640,7 @@ pub fn combine_decision(
             ia.5,
             ia.6,
             ia.7,
+            ia.8,
         );
         intended = res.0;
         rule = res.1;
@@ -1646,6 +1670,7 @@ pub fn combine_decision(
                 ea.5,
                 ea.6,
                 ea.7,
+                ea.8,
             )
             .0;
             if cfg.capabilities.any_step_up() {
@@ -1663,6 +1688,7 @@ pub fn combine_decision(
                     sa.5,
                     sa.6,
                     sa.7,
+                    sa.8,
                 )
                 .0;
                 if tier_rank(tier_su) > tier_rank(DecisionTier::StepUp) {

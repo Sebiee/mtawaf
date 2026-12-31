@@ -70,6 +70,9 @@ def resolve_secret(cfg: dict[str, Any], kv: KeyValueStore | None) -> tuple[bytes
     return secrets.token_hex(32).encode("utf-8"), "ephemeral"
 
 
+_CAMPAIGN_CAP = 20_000
+_CAMPAIGN_MAX_IPS = 16
+
 class ActiveDefenseEngine:
     """Stateless HMAC PoW challenges for gray-zone step-up + canary honeytoken traps."""
 
@@ -94,6 +97,9 @@ class ActiveDefenseEngine:
         self.canary_inject_in_shadow: bool = bool(c.get("canary_inject_in_shadow", False))
         self.quarantine_ttl_sec: int = int(c.get("quarantine_ttl_sec", 900))
         self.cohort_ttl_sec: int = int(c.get("cohort_ttl_sec", 900))
+        self.campaign_memory: bool = bool(c.get("campaign_memory", True))
+        self.campaign_ttl_sec: int = int(c.get("campaign_ttl_sec", 3600))
+        self.campaign_min_ips: int = int(c.get("campaign_min_ips", 2))
         # "entity": the actor, session or IP+TLS fingerprint that tripped a trap.
         # "entity_and_ip": also every client behind its IP (a shared NAT included).
         self.quarantine_scope: str = str(c.get("quarantine_scope", "entity"))
@@ -104,6 +110,10 @@ class ActiveDefenseEngine:
         self._quarantine: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._cohort_mitigations: OrderedDict[str, tuple[float, TrafficPredicate, str, str]] = OrderedDict()
         self._cohort_by_host: dict[str, set[str]] = {}
+        # Campaign memory: TLS fingerprint + User-Agent of clients blocked on attack evidence ->
+        # [expiry, the addresses that were blocked]. Scanners rotate addresses; their tooling stays.
+        self._campaigns: OrderedDict[str, list[Any]] = OrderedDict()
+        self.campaign_hits_total = 0
 
         self.canary_hits_total = 0
         self.pow_issued_total = 0
@@ -133,6 +143,12 @@ class ActiveDefenseEngine:
         cohort_ttl_sec = int(c.get("cohort_ttl_sec", 900))
         if cohort_ttl_sec < 1:
             raise ValueError(f"active_defense.cohort_ttl_sec must be >= 1, got {cohort_ttl_sec}")
+        campaign_ttl_sec = int(c.get("campaign_ttl_sec", 3600))
+        if campaign_ttl_sec < 1:
+            raise ValueError(f"active_defense.campaign_ttl_sec must be >= 1, got {campaign_ttl_sec}")
+        campaign_min_ips = int(c.get("campaign_min_ips", 2))
+        if not (1 <= campaign_min_ips <= _CAMPAIGN_MAX_IPS):
+            raise ValueError(f"active_defense.campaign_min_ips must be in [1, {_CAMPAIGN_MAX_IPS}], got {campaign_min_ips}")
         quarantine_scope = str(c.get("quarantine_scope", "entity"))
         if quarantine_scope not in {"entity", "entity_and_ip"}:
             raise ValueError(f"active_defense.quarantine_scope must be entity or entity_and_ip, not {quarantine_scope!r}")
@@ -155,6 +171,9 @@ class ActiveDefenseEngine:
             "quarantine_ttl_sec": quarantine_ttl_sec,
             "cohort_ttl_sec": cohort_ttl_sec,
             "quarantine_scope": quarantine_scope,
+            "campaign_memory": bool(c.get("campaign_memory", True)),
+            "campaign_ttl_sec": campaign_ttl_sec,
+            "campaign_min_ips": campaign_min_ips,
         }
         return parsed, secret, source
 
@@ -266,6 +285,68 @@ class ActiveDefenseEngine:
         if is_new:
             self.cohort_mitigations_activated_total += 1
         return True
+
+    @staticmethod
+    def _campaign_key(event: RequestEvent) -> str | None:
+        if not event.tls_ja4 or not event.user_agent:
+            return None
+        return f"{event.tls_ja4}|{event.user_agent[:256]}"
+
+    def mark_campaign(self, event: RequestEvent) -> None:
+        """Remembers the tooling (TLS fingerprint + User-Agent) of a client just blocked on attack
+        evidence in its own request."""
+        if not self.enabled or not self.campaign_memory or event.client_kind in ("internal", "regular") or not event.client_ip:
+            return
+        key = self._campaign_key(event)
+        if key is None:
+            return
+        exp = float(event.ts) + self.campaign_ttl_sec
+        rec = self._campaigns.get(key)
+        if rec is None:
+            rec = [exp, []]
+            self._campaigns[key] = rec
+            if len(self._campaigns) > _CAMPAIGN_CAP:
+                self._campaigns.popitem(last=False)
+        else:
+            self._campaigns.move_to_end(key)
+            if float(event.ts) > rec[0]:
+                rec[1].clear()
+        rec[0] = exp
+        if event.client_ip not in rec[1]:
+            if len(rec[1]) >= _CAMPAIGN_MAX_IPS:
+                rec[1].pop(0)
+            rec[1].append(event.client_ip)
+
+    def check_campaign(self, event: RequestEvent, attack_signal: int) -> tuple[float, list[Reason]]:
+        """A new address with the tooling of a campaign blocked from `campaign_min_ips` other
+        addresses is blocked when its own request carries attack evidence too (attack signal 3+:
+        payload model 0.17+ or a hard protocol finding), before its own history builds up."""
+        if not self.enabled or not self.campaign_memory or attack_signal < 3 or event.client_kind in ("internal", "regular"):
+            return 0.0, []
+        key = self._campaign_key(event)
+        if key is None:
+            return 0.0, []
+        rec = self._campaigns.get(key)
+        if rec is None:
+            return 0.0, []
+        now = float(event.ts)
+        if now > rec[0]:
+            del self._campaigns[key]
+            return 0.0, []
+        others = sum(1 for ip in rec[1] if ip != event.client_ip)
+        if others < self.campaign_min_ips:
+            return 0.0, []
+        self.campaign_hits_total += 1
+        return 0.90, [
+            Reason(
+                engine="active_defense",
+                code="CAMPAIGN_FINGERPRINT",
+                score=0.90,
+                detail=f"Same TLS fingerprint and User-Agent as a campaign blocked from {others} other addresses, with attack evidence",
+                evidence={"kind": "campaign_fingerprint", "tls_ja4": event.tls_ja4, "blocked_addresses": others,
+                          "attack_signal": int(attack_signal), "expires_in_s": round(rec[0] - now, 1)},
+            )
+        ]
 
     def check_cohort_mitigation(self, event: RequestEvent) -> tuple[float, float, list[Reason]]:
         """Check active non-IP cohort block/step-up rules. Returns (hard_score, soft_score, reasons)."""

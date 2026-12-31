@@ -73,8 +73,8 @@ exceptions:
     assert dec_legit.reasons == []
     assert pipe.suppressed_by_exception.get("job-listener-zip-download") == 1
 
-    # 2. Same IP + host + route with an actual SQLi payload is still flagged
-    #    (internal clients are capped at ALERT)
+    # 2. Same IP + host + route with an actual SQLi payload is still blocked: internal
+    #    networks are capped for behavioral reasons only, not for attack evidence
     sqli_ev = RequestEvent(
         ts=1700000105.0,
         client_ip="198.51.100.14",
@@ -86,7 +86,7 @@ exceptions:
         status=200,
     )
     dec_sqli = pipe.process_event(sqli_ev)
-    assert dec_sqli.intended_tier == DecisionTier.ALERT
+    assert dec_sqli.intended_tier == DecisionTier.BLOCK
     assert any(r.code == "PAYLOAD_EXPLOIT_ML" for r in dec_sqli.reasons)
 
     # 3. Expired rule does NOT suppress /admin

@@ -641,6 +641,18 @@ impl BurstAbuseTracker {
         set.len()
     }
 
+    /// Requests with attack evidence (payload model, hard protocol, recon probe paths) from
+    /// this client within the long window.
+    pub fn recent_attack_count(&self, ip: &str, now_ts: f64) -> usize {
+        let si = hash_shard(ip, NUM_ACTOR_SHARDS - 1);
+        let mut sh = self.by_ip[si].lock();
+        let Some(w) = sh.get_mut(ip) else {
+            return 0;
+        };
+        w.evict_before(now_ts - self.long_win);
+        w.n_attack
+    }
+
     pub fn has_route_creation(&self, ip: &str, route: &str, now_ts: f64) -> bool {
         let si = hash_shard(ip, NUM_ACTOR_SHARDS - 1);
         let mut sh = self.by_ip[si].lock();

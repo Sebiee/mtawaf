@@ -85,3 +85,7 @@ policy:
   watch_score_threshold: 0.22
   # Single-signal UEBA anomalies default to alert/step_up, never blind HTTP 403 block
   allow_single_ueba_block: false
+  # A throttle on behavioral grounds alone (no attack evidence in the client's requests) paces
+  # the client instead of refusing everything: this many requests a minute pass, the rest get
+  # 429 with Retry-After. 0 = every throttled request gets 429.
+  throttle_pace_per_min: 30

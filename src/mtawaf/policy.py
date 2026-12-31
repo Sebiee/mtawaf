@@ -598,6 +598,9 @@ class PolicyConfig:
     alert_score_threshold: float = 0.38
     watch_score_threshold: float = 0.22
     allow_single_ueba_block: bool = False
+    # Requests per minute a throttled client without attack evidence may still send (0 = every
+    # throttled request gets 429, as before v0.10.1).
+    throttle_pace_per_min: float = 30.0
     _explicit_thresholds: bool = field(default=False, repr=False, compare=False)
     _profile_cache: OrderedDict[tuple[str, str, str], "PolicyConfig"] = field(
         default_factory=OrderedDict, repr=False, compare=False
@@ -630,6 +633,11 @@ class PolicyConfig:
                 if not self.allow_single_ueba_block and pdef["allow_single_ueba_block"]:
                     self.allow_single_ueba_block = True
         self.capabilities = norm_caps
+        from mtawaf.engines.protocol import compile_static_probe_patterns
+
+        compile_static_probe_patterns((self.protocol or {}).get("static_probe_patterns"))
+        if not 0.0 <= float(self.throttle_pace_per_min) <= 6000.0:
+            raise ValueError(f"policy.throttle_pace_per_min must be 0..6000, got {self.throttle_pace_per_min}")
         if self.enforce_tiers is not None:
             for tv in self.enforce_tiers:
                 if tv not in VALID_TIERS:
@@ -834,6 +842,7 @@ class PolicyConfig:
             alert_score_threshold=float(pol["alert_score_threshold"]) if "alert_score_threshold" in pol else float(thr_defaults["alert_score_threshold"]),
             watch_score_threshold=float(pol["watch_score_threshold"]) if "watch_score_threshold" in pol else float(thr_defaults["watch_score_threshold"]),
             allow_single_ueba_block=bool(pol["allow_single_ueba_block"]) if "allow_single_ueba_block" in pol else single_ueba_dflt,
+            throttle_pace_per_min=float(pol["throttle_pace_per_min"]) if "throttle_pace_per_min" in pol else 30.0,
             _explicit_thresholds=True,
         )
 
@@ -869,6 +878,7 @@ def _eval_tier_tree(
     capability_score: float,
     active_defense_score: float,
     soft_active_defense_score: float,
+    content_evidence: float = 0.0,
 ) -> tuple[DecisionTier, str, str, float, float | None, str, DecisionTier, float, dict[str, float]]:
     risk_score = max(
         burst_score,
@@ -936,8 +946,11 @@ def _eval_tier_tree(
 
     cap = ""
     before_cap = intended
+    # Internal networks are capped for behavioral and inferred reasons; attack evidence in the
+    # request itself (payload model, static rules, hard protocol findings, not body size) at the
+    # block threshold blocks internal clients too: a trusted network, not a trusted request.
     if event.client_kind == "internal":
-        if intended in {DecisionTier.BLOCK, DecisionTier.THROTTLE}:
+        if intended in {DecisionTier.BLOCK, DecisionTier.THROTTLE} and content_evidence < cfg.block_score_threshold:
             intended = DecisionTier.ALERT
             cap = "internal_capped_at_alert"
     elif event.client_kind == "regular" and intended == DecisionTier.THROTTLE and exploit_max < cfg.alert_score_threshold:
@@ -993,6 +1006,7 @@ def combine_decision(
             capability_score=capability_score,
             active_defense_score=max(active_defense_score, cohort_score),
             soft_active_defense_score=max(soft_active_defense_score, soft_cohort_score),
+            content_evidence=max(payload_score, protocol_score),
         )
         enforced = _resolve_enforced(cfg, intended)
         if cfg.profile_mode == "shadow" and enforced != intended:
@@ -1008,7 +1022,7 @@ def combine_decision(
             else protocol_score
         )
 
-        def _project(allowed_modes: frozenset[str]) -> tuple[float, float, float, float, float, float, float, float]:
+        def _project(allowed_modes: frozenset[str]) -> tuple[float, float, float, float, float, float, float, float, float]:
             caps = cfg.capabilities
             m = lambda k: caps.get(k, "enforce")
             b_sc = burst_score if m("burst_abuse") in allowed_modes else 0.0
@@ -1027,7 +1041,8 @@ def combine_decision(
                 soft_active_defense_score if m("active_defense") in allowed_modes else 0.0,
                 soft_cohort_score if m("cohort") in allowed_modes else 0.0,
             )
-            return b_sc, u_sc, p_sc, pr_sc, spr_sc, cap_sc, ad_sc, sad_sc
+            content_sc = max(p_sc, pure_proto_score if m("protocol") in allowed_modes else 0.0, sr_sc)
+            return b_sc, u_sc, p_sc, pr_sc, spr_sc, cap_sc, ad_sc, sad_sc, content_sc
 
         int_args = _project(frozenset({"shadow", "step_up", "enforce"}))
         intended, rule, driver, value, thr, cap, before_cap, risk_score, scores = _eval_tier_tree(
@@ -1043,6 +1058,7 @@ def combine_decision(
             capability_score=int_args[5],
             active_defense_score=int_args[6],
             soft_active_defense_score=int_args[7],
+            content_evidence=int_args[8],
         )
 
         if cfg.shadow_mode:
@@ -1063,6 +1079,7 @@ def combine_decision(
                 capability_score=enf_args[5],
                 active_defense_score=enf_args[6],
                 soft_active_defense_score=enf_args[7],
+                content_evidence=enf_args[8],
             )[0]
             if any(mode == "step_up" for mode in cfg.capabilities.values()):
                 su_args = _project(frozenset({"enforce", "step_up"}))
@@ -1079,6 +1096,7 @@ def combine_decision(
                     capability_score=su_args[5],
                     active_defense_score=su_args[6],
                     soft_active_defense_score=su_args[7],
+                    content_evidence=su_args[8],
                 )[0]
                 if _TIER_RANK[tier_su] > _TIER_RANK[DecisionTier.STEP_UP]:
                     tier_su = DecisionTier.STEP_UP

@@ -114,3 +114,15 @@ Inspired by the macro control-plane ideas in Cloudflare's Autonomous WAF, built 
 - **Native body limits (`body_limits.rs`, `engines/body_limits.py`):** `default_kib` (128), `multipart_kib` (8192, on exception paths), `max_fields_kib` (512), per-path `exceptions_kib`; `mode: log` scores `0.45`, `mode: reject` scores `0.95` and answers `413`; enforced through `capabilities.static_rules`; ext_proc sizes its body buffer from it.
 - **Renames:** the Engine 1 section is `burst_abuse`, its repeated-probing reason code `REPEATED_PROBING`.
 - **Same decisions as `v0.8.0`:** a 24 h replay of real traffic gives the same tier, risk and reason codes per request (after the renames).
+
+---
+
+## `v0.10.1` — Fewer false positives, fewer misses *(completed)*
+
+From the first day of `preset: balanced` on a production cluster: one partner's sync was throttled (483 requests refused), and an SQL injection from an internal network reached its application.
+
+- **Novelty is not attack (`pipeline.rs`, `pipeline.py`):** the client's attack signal counts only attack evidence (payload model, hard protocol findings). Soft protocol scores (an unseen header, a rare route) no longer void the sparse-partner exemption of `IDOR_ENUMERATION`.
+- **Paced throttle (`policy.throttle_pace_per_min`, default `30`):** a throttle with no attack evidence in the request or in the client's burst window lets the client go on at the pace; only requests above it get `429`. Every `429` carries `Retry-After: 60`.
+- **Internal networks are not trusted requests (`policy.rs`, `policy.py`):** the internal cap at `alert` applies to behavioral grounds only; attack evidence in the request (payload model, static rules, hard protocol findings) at the block threshold blocks internal clients too.
+- **Probe paths:** built in: `phpinfo`, Spring `actuator` endpoints that leak (`env`, `heapdump`, ...), `jolokia`, Symfony `_profiler`, `server-status`, `.DS_Store`, router admin paths. Configurable per site: `protocol.static_probe_patterns` (regular expressions on the path, case-insensitive, checked at load and hot reload).
+- **Campaign memory (`active_defense.campaign_memory`, `campaign_ttl_sec` 3600, `campaign_min_ips` 2):** once a TLS fingerprint + User-Agent was blocked on attack evidence from 2 addresses, another address with the same tooling is blocked when its own request carries attack evidence too (payload `0.17`+ or a hard protocol finding). Reason `CAMPAIGN_FINGERPRINT`, counter `mtawaf_campaign_fingerprint_hits_total`.

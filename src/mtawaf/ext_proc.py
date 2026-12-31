@@ -457,7 +457,7 @@ class MtawafExtProcService:
             return self._immediate_response(
                 429,
                 "Too Many Requests",
-                {"x-mtawaf-tier": "throttle", "x-mtawaf-risk": f"{dec.risk_score:.3f}"},
+                {"x-mtawaf-tier": "throttle", "x-mtawaf-risk": f"{dec.risk_score:.3f}", "retry-after": "60"},
             )
         ad = self.pipeline.active_defense
         if (

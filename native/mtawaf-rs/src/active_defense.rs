@@ -52,7 +52,13 @@ pub struct ActiveDefenseSettings {
     pub quarantine_ttl_sec: i64,
     pub cohort_ttl_sec: i64,
     pub quarantine_scope: String,
+    pub campaign_memory: bool,
+    pub campaign_ttl_sec: i64,
+    pub campaign_min_ips: i64,
 }
+
+const CAMPAIGN_CAP: usize = 20_000;
+const CAMPAIGN_MAX_IPS: usize = 16;
 
 fn token_hex(n_bytes: usize) -> String {
     let mut b = vec![0u8; n_bytes];
@@ -84,6 +90,9 @@ struct RawActiveDefenseConfig {
     quarantine_ttl_sec: i64,
     cohort_ttl_sec: i64,
     quarantine_scope: String,
+    campaign_memory: bool,
+    campaign_ttl_sec: i64,
+    campaign_min_ips: i64,
 }
 
 impl Default for RawActiveDefenseConfig {
@@ -108,6 +117,9 @@ impl Default for RawActiveDefenseConfig {
             quarantine_ttl_sec: 900,
             cohort_ttl_sec: 900,
             quarantine_scope: "entity".into(),
+            campaign_memory: true,
+            campaign_ttl_sec: 3600,
+            campaign_min_ips: 2,
         }
     }
 }
@@ -175,6 +187,12 @@ impl ActiveDefenseSettings {
         if raw.cohort_ttl_sec < 1 {
             return Err("active_defense.cohort_ttl_sec must be >= 1".into());
         }
+        if raw.campaign_ttl_sec < 1 {
+            return Err("active_defense.campaign_ttl_sec must be >= 1".into());
+        }
+        if !(1..=CAMPAIGN_MAX_IPS as i64).contains(&raw.campaign_min_ips) {
+            return Err(format!("active_defense.campaign_min_ips must be in 1..={CAMPAIGN_MAX_IPS}"));
+        }
         let q_scope = raw.quarantine_scope.trim().to_ascii_lowercase();
         if !matches!(q_scope.as_str(), "entity" | "entity_and_ip") {
             return Err(format!(
@@ -201,6 +219,9 @@ impl ActiveDefenseSettings {
             quarantine_ttl_sec: raw.quarantine_ttl_sec,
             cohort_ttl_sec: raw.cohort_ttl_sec,
             quarantine_scope: q_scope,
+            campaign_memory: raw.campaign_memory,
+            campaign_ttl_sec: raw.campaign_ttl_sec,
+            campaign_min_ips: raw.campaign_min_ips,
         })
     }
 
@@ -225,6 +246,10 @@ pub struct ActiveDefenseEngine {
     quarantine: Vec<Mutex<LruCache<String, (f64, String), RandomState>>>,
     used_nonces: Vec<Mutex<LruCache<String, f64, RandomState>>>,
     cohorts: RwLock<CohortStore>,
+    /// Campaign memory: TLS fingerprint + User-Agent of clients blocked on attack evidence ->
+    /// (expiry, the addresses that were blocked). Scanners rotate addresses; their tooling stays.
+    campaigns: Vec<Mutex<LruCache<String, (f64, Vec<String>), RandomState>>>,
+    pub campaign_hits_total: AtomicU64,
     pub canary_hits_total: AtomicU64,
     pub pow_issued_total: AtomicU64,
     pub pow_passed_total: AtomicU64,
@@ -282,6 +307,10 @@ impl ActiveDefenseEngine {
                 .map(|_| Mutex::new(LruCache::with_hasher(n_cap, RandomState::new())))
                 .collect(),
             cohorts: RwLock::new(CohortStore::default()),
+            campaigns: (0..SHARDS)
+                .map(|_| Mutex::new(LruCache::with_hasher(NonZeroUsize::new((CAMPAIGN_CAP / SHARDS).max(16)).unwrap(), RandomState::new())))
+                .collect(),
+            campaign_hits_total: AtomicU64::new(0),
             canary_hits_total: AtomicU64::new(0),
             pow_issued_total: AtomicU64::new(0),
             pow_passed_total: AtomicU64::new(0),
@@ -303,6 +332,10 @@ impl ActiveDefenseEngine {
                 .map(|_| Mutex::new(LruCache::with_hasher(n_cap, RandomState::new())))
                 .collect(),
             cohorts: RwLock::new(CohortStore::default()),
+            campaigns: (0..SHARDS)
+                .map(|_| Mutex::new(LruCache::with_hasher(NonZeroUsize::new((CAMPAIGN_CAP / SHARDS).max(16)).unwrap(), RandomState::new())))
+                .collect(),
+            campaign_hits_total: AtomicU64::new(0),
             canary_hits_total: AtomicU64::new(0),
             pow_issued_total: AtomicU64::new(0),
             pow_passed_total: AtomicU64::new(0),
@@ -726,6 +759,84 @@ impl ActiveDefenseEngine {
         if is_new {
             self.cohort_mitigations_activated_total.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn campaign_key(event: &RequestEvent) -> Option<String> {
+        if event.tls_ja4.is_empty() || event.user_agent.is_empty() {
+            return None;
+        }
+        let ua: String = event.user_agent.chars().take(256).collect();
+        Some(format!("{}|{}", event.tls_ja4, ua))
+    }
+
+    /// Remembers the tooling (TLS fingerprint + User-Agent) of a client just blocked on attack
+    /// evidence in its own request.
+    pub fn mark_campaign(&self, event: &RequestEvent) {
+        let s = self.cfg.load();
+        if !s.enabled || !s.campaign_memory || event.client_kind.is_trusted() || event.client_ip.is_empty() {
+            return;
+        }
+        let Some(key) = Self::campaign_key(event) else {
+            return;
+        };
+        let exp = event.ts + s.campaign_ttl_sec as f64;
+        let mut g = self.campaigns[str_shard(&key)].lock();
+        let rec = g.get_or_insert_mut(key, || (exp, Vec::new()));
+        if event.ts > rec.0 {
+            rec.1.clear();
+        }
+        rec.0 = exp;
+        if !rec.1.iter().any(|ip| ip == &event.client_ip) {
+            if rec.1.len() >= CAMPAIGN_MAX_IPS {
+                rec.1.remove(0);
+            }
+            rec.1.push(event.client_ip.clone());
+        }
+    }
+
+    /// A new address with the tooling of a campaign blocked from `campaign_min_ips` other
+    /// addresses is blocked when its own request carries attack evidence too (attack signal 3+:
+    /// payload model 0.17+ or a hard protocol finding), before its own history builds up.
+    pub fn check_campaign(&self, event: &RequestEvent, attack_signal: i32) -> (f64, Vec<Reason>) {
+        let s = self.cfg.load();
+        if !s.enabled || !s.campaign_memory || attack_signal < 3 || event.client_kind.is_trusted() {
+            return (0.0, Vec::new());
+        }
+        let Some(key) = Self::campaign_key(event) else {
+            return (0.0, Vec::new());
+        };
+        let mut g = self.campaigns[str_shard(&key)].lock();
+        let Some(rec) = g.peek(&key) else {
+            return (0.0, Vec::new());
+        };
+        if event.ts > rec.0 {
+            g.pop(&key);
+            return (0.0, Vec::new());
+        }
+        let others = rec.1.iter().filter(|ip| **ip != event.client_ip).count();
+        if (others as i64) < s.campaign_min_ips {
+            return (0.0, Vec::new());
+        }
+        let expires_in = rec.0 - event.ts;
+        drop(g);
+        self.campaign_hits_total.fetch_add(1, Ordering::Relaxed);
+        let mut ev = Map::new();
+        ev.insert("kind".into(), Value::String("campaign_fingerprint".into()));
+        ev.insert("tls_ja4".into(), Value::String(event.tls_ja4.clone()));
+        ev.insert("blocked_addresses".into(), Value::from(others as u64));
+        ev.insert("attack_signal".into(), Value::from(attack_signal));
+        ev.insert("expires_in_s".into(), Value::from((expires_in * 10.0).round() / 10.0));
+        (
+            0.90,
+            vec![Reason::new(
+                "active_defense",
+                "CAMPAIGN_FINGERPRINT",
+                0.90,
+                format!("Same TLS fingerprint and User-Agent as a campaign blocked from {others} other addresses, with attack evidence"),
+                "",
+                ev,
+            )],
+        )
     }
 
     pub fn check_cohort_mitigation(&self, event: &RequestEvent) -> (f64, f64, Vec<Reason>) {

@@ -246,7 +246,8 @@ def test_ext_proc_post_body_sqli_block_and_observability_mode():
 
 
 def test_ext_proc_two_phase_404_fuzzing_and_bulk_exfil():
-    pipeline = MtawafPipeline(PolicyConfig(shadow_mode=False))
+    # Pace 0: every throttled request gets 429 at once (the two-phase path under test here).
+    pipeline = MtawafPipeline(PolicyConfig(shadow_mode=False, throttle_pace_per_min=0.0))
     svc, srv, chan, process_stub, _, out_buf = _start_grpc(pipeline)
     try:
         # 18 requests returning 404 via ResponseHeaders -> 19th request throttled in RequestHeaders!
@@ -276,6 +277,8 @@ def test_ext_proc_two_phase_404_fuzzing_and_bulk_exfil():
         )
         assert resp_19[0].WhichOneof("response") == "immediate_response"
         assert resp_19[0].immediate_response.status.code == 429
+        hdrs, _ = _mutation_to_dict(resp_19[0].immediate_response.headers)
+        assert hdrs.get("retry-after") == "60"
 
         # Bulk exfil in ResponseHeaders: 30 normal 1KB responses then 18 MiB response
         for i in range(30):

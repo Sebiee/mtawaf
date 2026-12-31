@@ -402,7 +402,7 @@ def test_behavior_seq_v2_cold_and_warm_recon_vs_benign() -> None:
             ev_b = _ev(ts=base_ts + i * 1.5, client_ip=ip_atk, path=p, status=403)
             py.observe_self_block(ev_b, 403)
             rs.observe_self_block(ev_b, 403)
-        ev_follow = _ev(ts=base_ts + 6.0, client_ip=ip_atk, path="/server-status", status=404)
+        ev_follow = _ev(ts=base_ts + 6.0, client_ip=ip_atk, path="/debug/vars", status=404)
         p_dec = py.process_event(ev_follow)
         r_dec = rs.process_event(ev_follow)
         assert any(r.code == "AGENTIC_RECON_SEQUENCE_ML" for r in p_dec.reasons), p_dec.reasons
