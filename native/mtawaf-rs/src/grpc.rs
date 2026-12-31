@@ -112,6 +112,11 @@ pub struct ExtProcConfig {
     pub reload_dry_run_mode_parsed: ReloadDryRunMode,
     pub reload_max_benign_escalations: usize,
     pub block_status_code: i32,
+    /// HTML templates a browser gets when refused (crate::refusal); empty = built-in page.
+    pub block_page_file: Option<String>,
+    pub throttle_page_file: Option<String>,
+    pub block_page: Option<Arc<str>>,
+    pub throttle_page: Option<Arc<str>>,
     pub verbose: bool,
 }
 
@@ -141,6 +146,10 @@ impl Default for ExtProcConfig {
             reload_dry_run_mode_parsed: ReloadDryRunMode::Log,
             reload_max_benign_escalations: 0,
             block_status_code: 403,
+            block_page_file: None,
+            throttle_page_file: None,
+            block_page: None,
+            throttle_page: None,
             verbose: true,
         }
     }
@@ -169,6 +178,8 @@ struct ExtProcConfigSerde {
     reload_dry_run_mode: String,
     reload_max_benign_escalations: usize,
     block_status_code: i32,
+    block_page_file: Option<String>,
+    throttle_page_file: Option<String>,
     verbose: bool,
 }
 
@@ -196,6 +207,8 @@ impl Default for ExtProcConfigSerde {
             reload_dry_run_mode: d.reload_dry_run_mode,
             reload_max_benign_escalations: d.reload_max_benign_escalations,
             block_status_code: d.block_status_code,
+            block_page_file: d.block_page_file,
+            throttle_page_file: d.throttle_page_file,
             verbose: d.verbose,
         }
     }
@@ -235,8 +248,19 @@ impl ExtProcConfig {
             reload_dry_run_mode_parsed,
             reload_max_benign_escalations: s.reload_max_benign_escalations,
             block_status_code: s.block_status_code,
+            block_page_file: s.block_page_file.filter(|v| !v.trim().is_empty()),
+            throttle_page_file: s.throttle_page_file.filter(|v| !v.trim().is_empty()),
+            block_page: None,
+            throttle_page: None,
             verbose: s.verbose,
         }
+    }
+
+    /// Reads the refusal page templates named in the config (at start and on every reload).
+    pub fn load_pages(&mut self) -> Result<(), String> {
+        self.block_page = crate::refusal::load_page(self.block_page_file.as_deref())?;
+        self.throttle_page = crate::refusal::load_page(self.throttle_page_file.as_deref())?;
+        Ok(())
     }
 
     pub fn sync_parsed_fields(&mut self) {
@@ -598,7 +622,8 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
         let res: Result<(), String> = (|| {
             let (merged, sha, ov_files) = load_merged_config_dict(config_path, overrides_dir, true)?;
             let new_pol = PolicyConfig::from_yaml_value(&merged, sha.clone(), ov_files.len(), true)?;
-            let new_ep = ExtProcConfig::from_yaml(new_pol.ext_proc.as_ref());
+            let mut new_ep = ExtProcConfig::from_yaml(new_pol.ext_proc.as_ref());
+            new_ep.load_pages()?;
             if tier_order(&new_ep.min_emit_tier).is_none() {
                 return Err(format!("Unsupported min_emit_tier={:?}", new_ep.min_emit_tier));
             }
@@ -650,6 +675,10 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
             next_cfg.reload_dry_run_mode = new_ep.reload_dry_run_mode;
             next_cfg.reload_max_benign_escalations = new_ep.reload_max_benign_escalations;
             next_cfg.block_status_code = new_ep.block_status_code;
+            next_cfg.block_page_file = new_ep.block_page_file;
+            next_cfg.throttle_page_file = new_ep.throttle_page_file;
+            next_cfg.block_page = new_ep.block_page;
+            next_cfg.throttle_page = new_ep.throttle_page;
             next_cfg.sync_parsed_fields();
             self.cfg.store(Arc::new(next_cfg));
             self.config_reloads_total.fetch_add(1, Ordering::Relaxed);
@@ -720,23 +749,42 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
         let risk_s = format!("{:.3}", dec.risk_score);
         if dec.tier == DecisionTier::Block {
             self.blocked_total.fetch_add(1, Ordering::Relaxed);
-            let (status_code, msg) = self.block_response_for(dec, event);
+            let (status_code, _msg) = self.block_response_for(dec, event);
+            let (body, ctype) = crate::refusal::render(
+                crate::refusal::RefusalKind::Block,
+                status_code,
+                cfg.block_page.as_deref(),
+                event,
+                current_unix_ts(),
+            );
             return (
                 encode_immediate_response(
                     status_code,
-                    msg.as_bytes(),
-                    &[("x-mtawaf-tier", "block"), ("x-mtawaf-risk", &risk_s)],
+                    &body,
+                    &[("content-type", ctype), ("cache-control", "no-store"), ("x-mtawaf-tier", "block")],
                 ),
                 true,
             );
         }
         if dec.tier == DecisionTier::Throttle {
             self.throttled_total.fetch_add(1, Ordering::Relaxed);
+            let (body, ctype) = crate::refusal::render(
+                crate::refusal::RefusalKind::Throttle,
+                429,
+                cfg.throttle_page.as_deref(),
+                event,
+                current_unix_ts(),
+            );
             return (
                 encode_immediate_response(
                     429,
-                    b"Too Many Requests",
-                    &[("x-mtawaf-tier", "throttle"), ("x-mtawaf-risk", &risk_s), ("retry-after", "60")],
+                    &body,
+                    &[
+                        ("content-type", ctype),
+                        ("cache-control", "no-store"),
+                        ("x-mtawaf-tier", "throttle"),
+                        ("retry-after", "60"),
+                    ],
                 ),
                 true,
             );
@@ -783,7 +831,6 @@ mtawaf_config_last_reload_timestamp_seconds {last_ts:.3}\n",
                             ("location", url),
                             ("x-risk-action", "step_up_mfa"),
                             ("x-mtawaf-tier", "step_up"),
-                            ("x-mtawaf-risk", &risk_s),
                         ],
                     ),
                     true,
@@ -1148,12 +1195,18 @@ fn handle_stream_msg(service: &ExtProcService, st: &mut StreamState, req: Proces
                         st.resp_body_evaluated = true;
                         if !obs && dec_rb.tier == DecisionTier::Block {
                             service.blocked_total.fetch_add(1, Ordering::Relaxed);
-                            let risk_s = format!("{:.3}", dec_rb.risk_score);
+                            let (body, ctype) = crate::refusal::render(
+                                crate::refusal::RefusalKind::Block,
+                                500,
+                                service.cfg.load().block_page.as_deref(),
+                                Some(&*ev),
+                                current_unix_ts(),
+                            );
                             return (
                                 encode_immediate_response(
                                     500,
-                                    b"Response blocked by mtawaf",
-                                    &[("x-mtawaf-tier", "block"), ("x-mtawaf-risk", &risk_s)],
+                                    &body,
+                                    &[("content-type", ctype), ("cache-control", "no-store"), ("x-mtawaf-tier", "block")],
                                 ),
                                 true,
                             );

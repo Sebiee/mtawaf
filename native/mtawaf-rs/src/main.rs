@@ -214,6 +214,10 @@ fn main() -> Result<(), String> {
             }
 
             let mut ep_cfg = ExtProcConfig::from_yaml(pcfg.ext_proc.as_ref());
+            // A page that cannot be read leaves the built-in page; it never stops the WAF.
+            if let Err(e) = ep_cfg.load_pages() {
+                eprintln!("[mtawaf-ext-proc] warning: refusal page not loaded, using the built-in one: {e}");
+            }
             if let Some(h) = grpc_host {
                 ep_cfg.grpc_host = h;
             }

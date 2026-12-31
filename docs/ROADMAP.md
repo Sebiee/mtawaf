@@ -117,6 +117,11 @@ Inspired by the macro control-plane ideas in Cloudflare's Autonomous WAF, built 
 
 ---
 
+## `v0.10.2` — A refusal a person can act on *(completed)*
+
+- **Refusal pages (`refusal.rs`, `refusal.py`):** a browser (`Accept: text/html`) that is blocked or throttled gets an HTML page; any other client gets JSON (`{"error","status","request_id"}`). The operator's own pages come from `ext_proc.block_page_file` and `ext_proc.throttle_page_file` (read at start and on every reload; a file that cannot be read leaves a plain built-in page). Placeholders, HTML-escaped: `{{status}}`, `{{request_id}}` (the request's `x-request-id`, reduced to ID characters), `{{time}}` (UTC), `{{host}}`. The page says nothing about why: reasons and scores stay in the findings.
+- **No score to clients:** refusals and step-up redirects no longer carry `x-mtawaf-risk` (it told an attacker how close a payload came to the threshold). `x-mtawaf-tier` stays. Upstream request headers (`inject_risk_headers`) are unchanged.
+
 ## `v0.10.1` — Fewer false positives, fewer misses *(completed)*
 
 From the first day of `preset: balanced` on a production cluster: one partner's sync was throttled (483 requests refused), and an SQL injection from an internal network reached its application.

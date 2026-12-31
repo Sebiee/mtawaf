@@ -28,7 +28,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mtawaf
-          image: ghcr.io/sebiee/mtawaf:0.10.1
+          image: ghcr.io/sebiee/mtawaf:0.10.2
           imagePullPolicy: IfNotPresent
           args:
             - "ext-proc"

@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "mtawaf-rs"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "ahash",
  "aho-corasick",

@@ -6,7 +6,7 @@ on:
       tag:
         description: Image tag for mtawaf
         required: false
-        default: "0.10.1"
+        default: "0.10.2"
   push:
     tags:
       - "v*"
@@ -35,7 +35,7 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/v}"
           else
-            TAG="0.10.1"
+            TAG="0.10.2"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 

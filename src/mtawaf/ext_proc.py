@@ -30,6 +30,7 @@ from mtawaf.ext_proc_proto import (
 )
 from mtawaf.normalizer import decode_http_body, is_static_asset
 from mtawaf.pipeline import MtawafPipeline
+from mtawaf import refusal
 from mtawaf.policy import PolicyConfig, compute_bundle_sha256, list_override_files, load_merged_config_dict, resolve_overrides_dir
 from mtawaf.schema import Decision, DecisionTier, RequestEvent
 from mtawaf.shadow import TIER_ORDER
@@ -90,6 +91,9 @@ class ExtProcConfig:
     reload_dry_run_mode: str = "log"  # "off" | "log" | "enforce"
     reload_max_benign_escalations: int = 0
     block_status_code: int = 403
+    # HTML templates a browser gets when refused (mtawaf.refusal); unset = built-in page.
+    block_page_file: str | None = None
+    throttle_page_file: str | None = None
 
     verbose: bool = True
 
@@ -155,6 +159,15 @@ class MtawafExtProcService:
         if tier_key not in TIER_ORDER:
             raise ValueError(f"Unsupported min_emit_tier={self.cfg.min_emit_tier!r}")
         self._min_tier_rank = TIER_ORDER[tier_key]
+
+        # Refusal pages: one that cannot be read leaves the built-in page; it never stops the WAF.
+        self._block_page: str | None = None
+        self._throttle_page: str | None = None
+        try:
+            self._block_page = refusal.load_page(self.cfg.block_page_file)
+            self._throttle_page = refusal.load_page(self.cfg.throttle_page_file)
+        except (OSError, ValueError) as e:
+            _ep_log(f"refusal page not loaded, using the built-in one: {e}", True, level="warning")
 
         self._findings_fh: TextIO | None = None
         if self.cfg.findings_file:
@@ -259,6 +272,8 @@ class MtawafExtProcService:
                     f"expected one of {sorted(VALID_RELOAD_DRY_RUN_MODES)}"
                 )
             new_ep.reload_dry_run_mode = new_dr_mode
+            new_block_page = refusal.load_page(new_ep.block_page_file)
+            new_throttle_page = refusal.load_page(new_ep.throttle_page_file)
 
             # Validate active_defense config and prepare optional model reloads outside self._lock
             ActiveDefenseEngine.validate_config(new_pol.active_defense, kv=self.pipeline.ueba_engine.store)
@@ -309,6 +324,10 @@ class MtawafExtProcService:
                 self.cfg.reload_dry_run_mode = new_ep.reload_dry_run_mode
                 self.cfg.reload_max_benign_escalations = new_ep.reload_max_benign_escalations
                 self.cfg.block_status_code = new_ep.block_status_code
+                self.cfg.block_page_file = new_ep.block_page_file
+                self.cfg.throttle_page_file = new_ep.throttle_page_file
+                self._block_page = new_block_page
+                self._throttle_page = new_throttle_page
                 self._min_tier_rank = new_rank
                 self.config_sha256 = bundle_sha
                 self.config_overrides_count = len(ov_files)
@@ -407,11 +426,13 @@ class MtawafExtProcService:
             self.step_up_total += 1
         return hdrs
 
-    def _immediate_response(self, status_code: int, body_text: str, extra_headers: dict[str, str] | None = None) -> Any:
+    def _immediate_response(
+        self, status_code: int, body_text: str | bytes, extra_headers: dict[str, str] | None = None
+    ) -> Any:
         t = self._t
         imm = t["ImmediateResponse"]()
         imm.status.code = int(status_code)
-        imm.body = body_text.encode("utf-8")
+        imm.body = body_text if isinstance(body_text, bytes) else body_text.encode("utf-8")
         imm.details = f"mtawaf:{status_code}"
         if extra_headers:
             imm.headers.CopyFrom(make_header_mutation(set_headers=extra_headers))
@@ -446,18 +467,20 @@ class MtawafExtProcService:
 
         if dec.tier == DecisionTier.BLOCK:
             self.blocked_total += 1
-            status_code, msg = self._block_response_for(dec, event)
+            status_code, _msg = self._block_response_for(dec, event)
+            body, ctype = refusal.render(refusal.BLOCK, status_code, self._block_page, event, time.time())
             return self._immediate_response(
                 status_code,
-                msg,
-                {"x-mtawaf-tier": "block", "x-mtawaf-risk": f"{dec.risk_score:.3f}"},
+                body,
+                {"content-type": ctype, "cache-control": "no-store", "x-mtawaf-tier": "block"},
             )
         if dec.tier == DecisionTier.THROTTLE:
             self.throttled_total += 1
+            body, ctype = refusal.render(refusal.THROTTLE, 429, self._throttle_page, event, time.time())
             return self._immediate_response(
                 429,
-                "Too Many Requests",
-                {"x-mtawaf-tier": "throttle", "x-mtawaf-risk": f"{dec.risk_score:.3f}", "retry-after": "60"},
+                body,
+                {"content-type": ctype, "cache-control": "no-store", "x-mtawaf-tier": "throttle", "retry-after": "60"},
             )
         ad = self.pipeline.active_defense
         if (
@@ -497,7 +520,6 @@ class MtawafExtProcService:
                     "location": self.cfg.step_up_redirect_url,
                     "x-risk-action": "step_up_mfa",
                     "x-mtawaf-tier": "step_up",
-                    "x-mtawaf-risk": f"{dec.risk_score:.3f}",
                 },
             )
 
@@ -793,10 +815,11 @@ class MtawafExtProcService:
                             resp_body_evaluated = True
                             if not obs and dec_rb.tier == DecisionTier.BLOCK:
                                 self.blocked_total += 1
+                                body, ctype = refusal.render(refusal.BLOCK, 500, self._block_page, event, time.time())
                                 yield self._immediate_response(
                                     500,
-                                    "Response blocked by mtawaf",
-                                    {"x-mtawaf-tier": "block", "x-mtawaf-risk": f"{dec_rb.risk_score:.3f}"},
+                                    body,
+                                    {"content-type": ctype, "cache-control": "no-store", "x-mtawaf-tier": "block"},
                                 )
                                 return
                     yield t["ProcessingResponse"](response_body=t["BodyResponse"]())

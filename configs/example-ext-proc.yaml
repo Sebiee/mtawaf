@@ -64,6 +64,10 @@ ext_proc:
   # The most body bytes mtawaf buffers per request; body_limits raises it as needed.
   max_body_bytes: 16384
   inject_risk_headers: true
+  # Pages a refused browser gets (placeholders {{status}} {{request_id}} {{time}} {{host}});
+  # unset: a plain built-in page. Other clients get JSON.
+  # block_page_file: /etc/mtawaf/blocked.html
+  # throttle_page_file: /etc/mtawaf/throttled.html
   min_emit_tier: "alert"       # allow | watch | alert | step_up | throttle | block
   output_format: "ocsf"        # ocsf | json
   emit_stdout: true

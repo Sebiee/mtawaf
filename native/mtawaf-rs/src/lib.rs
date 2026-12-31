@@ -16,6 +16,7 @@ pub mod pipeline;
 pub mod policy;
 pub mod proto;
 pub mod protocol;
+pub mod refusal;
 pub mod replay;
 pub mod schema;
 pub mod sqlite;
