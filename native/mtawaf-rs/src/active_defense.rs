@@ -986,4 +986,71 @@ impl ActiveDefenseEngine {
         }
         loaded
     }
+
+    pub fn sweep_expired(&self, now_ts: f64) -> usize {
+        let mut evicted = 0usize;
+        for shard in &self.quarantine {
+            let mut g = shard.lock();
+            let expired: Vec<String> = g
+                .iter()
+                .filter(|(_, (exp, _))| now_ts > *exp)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                g.pop(&k);
+                evicted += 1;
+            }
+        }
+        for shard in &self.used_nonces {
+            let mut g = shard.lock();
+            let expired: Vec<String> = g
+                .iter()
+                .filter(|(_, &exp)| now_ts > exp)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                g.pop(&k);
+                evicted += 1;
+            }
+        }
+        for shard in &self.campaigns {
+            let mut g = shard.lock();
+            let expired: Vec<String> = g
+                .iter()
+                .filter(|(_, (exp, _))| now_ts > *exp)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                g.pop(&k);
+                evicted += 1;
+            }
+        }
+        {
+            let mut g = self.cohorts.write();
+            let expired: Vec<(String, String)> = g
+                .rules
+                .iter()
+                .filter(|(_, (exp, _, _, _))| now_ts > *exp)
+                .map(|(k, (_, pred, _, _))| {
+                    let h = pred
+                        .host
+                        .as_deref()
+                        .map(|h| h.to_ascii_lowercase())
+                        .unwrap_or_else(|| "*".to_string());
+                    (h, k.clone())
+                })
+                .collect();
+            for (h, k) in expired {
+                g.rules.shift_remove(&k);
+                if let Some(set) = g.by_host.get_mut(&h) {
+                    set.remove(&k);
+                    if set.is_empty() {
+                        g.by_host.remove(&h);
+                    }
+                }
+                evicted += 1;
+            }
+        }
+        evicted
+    }
 }

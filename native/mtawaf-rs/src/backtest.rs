@@ -520,8 +520,8 @@ impl BacktestRingBuffer {
             guard.insert(
                 h.clone(),
                 HostRing {
-                    regular: VecDeque::with_capacity(self.max_regular.min(64)),
-                    other: VecDeque::with_capacity(self.max_other.min(64)),
+                    regular: VecDeque::new(),
+                    other: VecDeque::new(),
                 },
             );
         }
@@ -683,7 +683,7 @@ impl DecisionHistoryBuffer {
         let cap = maxlen.max(16);
         Self {
             maxlen: cap,
-            buf: Mutex::new(VecDeque::with_capacity(cap.min(256))),
+            buf: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -834,10 +834,10 @@ impl Default for BacktestConfigSerde {
             enabled: true,
             min_history_for_block: 30,
             max_step_up_fpr: 0.005,
-            max_regular_per_host: 1024,
-            max_other_per_host: 1024,
-            max_hosts: 512,
-            max_decision_history: 4096,
+            max_regular_per_host: 512,
+            max_other_per_host: 512,
+            max_hosts: 128,
+            max_decision_history: 2048,
         }
     }
 }

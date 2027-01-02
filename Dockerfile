@@ -80,6 +80,8 @@ PY
 
 FROM debian:bookworm-slim AS slim-rust
 
+ENV MALLOC_ARENA_MAX=2
+
 RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-0 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 mtawaf \
@@ -111,7 +113,8 @@ FROM python:3.12-slim AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
-    OMP_NUM_THREADS=2
+    OMP_NUM_THREADS=2 \
+    MALLOC_ARENA_MAX=2
 
 RUN groupadd --gid 10001 mtawaf \
     && useradd --uid 10001 --gid 10001 --home-dir /var/lib/mtawaf --shell /sbin/nologin mtawaf \

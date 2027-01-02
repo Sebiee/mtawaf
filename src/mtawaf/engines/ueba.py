@@ -545,7 +545,12 @@ class UebaStore:
 
     def record_global_transition(self, host: str, prev_route: str, curr_route: str) -> None:
         h = host.lower()
-        h_map = self._global_trans.setdefault(h, {})
+        h_map = self._global_trans.get(h)
+        if h_map is None:
+            if len(self._global_trans) >= 2048:
+                return
+            h_map = {}
+            self._global_trans[h] = h_map
         row = h_map.get(prev_route)
         if row is None:
             if len(h_map) >= 512:
@@ -1111,16 +1116,19 @@ class UebaEngine:
             if event.geo is not None:
                 if event.geo.country:
                     prof.last_country = event.geo.country
-                    prof.seen_countries.add(event.geo.country)
+                    if len(prof.seen_countries) < 64:
+                        prof.seen_countries.add(event.geo.country)
                 if event.geo.lat is not None and event.geo.lon is not None:
                     prof.last_lat = event.geo.lat
                     prof.last_lon = event.geo.lon
                 if event.geo.asn is not None:
                     prof.last_asn = event.geo.asn
-                    prof.seen_asns.add(event.geo.asn)
+                    if len(prof.seen_asns) < 64:
+                        prof.seen_asns.add(event.geo.asn)
             if event.tls_ja4:
                 prof.last_ja4 = event.tls_ja4
-                prof.seen_ja4s.add(event.tls_ja4)
+                if len(prof.seen_ja4s) < 64:
+                    prof.seen_ja4s.add(event.tls_ja4)
             if prof.last_route and event.status < 500 and dt_since_last >= 0.5:
                 t_row = prof.transitions.get(prof.last_route)
                 if t_row is None and len(prof.transitions) < 256:

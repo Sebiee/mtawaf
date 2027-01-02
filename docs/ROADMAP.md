@@ -117,6 +117,14 @@ Inspired by the macro control-plane ideas in Cloudflare's Autonomous WAF, built 
 
 ---
 
+## `v0.10.3` — Bounded memory and periodic state sweeping *(completed)*
+
+Under sustained scan bursts and high-cardinality sync traffic, in-memory state grew in steps and was not released after bursts ended.
+
+- **Bounded per-client & per-route state (`capability.rs`, `capability.py`, `ueba.rs`, `ueba.py`, `burst_abuse.rs`, `cohort.rs`, `backtest.rs`, `pipeline.rs`):** capped previously unbounded inner maps/sets in capability tracking and UEBA profiles, replaced single-owner hash sets with inline `SmallVec`, switched sliding windows to lazy `VecDeque::new()`, tightened default store/cache caps (`max_sessions`, `max_routes`, `max_ids_per_route`, `earned_regular`, `internal_ip_cache`, `login_cache`), and stopped caching empty actor profiles on miss.
+- **Shared policy profile cache (`policy.rs`):** replaced full deep-cloned `PolicyConfig` LRU entries with an index-only LRU pointing to lazily built `Arc<PolicyConfig>` profiles.
+- **Periodic TTL sweeping & allocator trimming (`pipeline.rs`, `grpc.rs`, `main.rs`, `ffi.rs`, `onnx.rs`, `Dockerfile`):** added 60s background `sweep_expired` loops across all stateful engines plus `malloc_trim(0)` on glibc, set `MALLOC_ARENA_MAX=2` in container images, disabled ONNX Runtime `mem_pattern`/`cpu_mem_arena` by default (opt-in via `MTAWAF_ORT_ENABLE_ARENA=1`), and exposed `mtawaf_process_rss_bytes` and `mtawaf_state_entries{store=...}` Prometheus gauges.
+
 ## `v0.10.2` — A refusal a person can act on *(completed)*
 
 - **Refusal pages (`refusal.rs`, `refusal.py`):** a browser (`Accept: text/html`) that is blocked or throttled gets an HTML page; any other client gets JSON (`{"error","status","request_id"}`). The operator's own pages come from `ext_proc.block_page_file` and `ext_proc.throttle_page_file` (read at start and on every reload; a file that cannot be read leaves a plain built-in page). Placeholders, HTML-escaped: `{{status}}`, `{{request_id}}` (the request's `x-request-id`, reduced to ID characters), `{{time}}` (UTC), `{{host}}`. The page says nothing about why: reasons and scores stay in the findings.

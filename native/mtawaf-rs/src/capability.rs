@@ -9,6 +9,7 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Map, Value};
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -18,6 +19,32 @@ use url::Url;
 
 const NUM_HOST_SHARDS: usize = 32;
 const EMBEDDED_BOLA_GBDT: &str = include_str!("../../../src/mtawaf/engines/capability_gbdt_v2.json");
+const MAX_OPAQUE_INDEX_ENTRIES: usize = 512;
+const MAX_OPAQUE_CAPS_INDEX_ENTRIES: usize = 128;
+const MAX_CROSS_OWNER_VICTIMS: usize = 64;
+const MAX_FLOW_EDGE_TARGETS: usize = 64;
+const MAX_TOKEN_PRODUCERS: usize = 16;
+
+type SmallOwners = SmallVec<[String; 1]>;
+
+#[inline]
+fn owners_insert(v: &mut SmallOwners, s: String, cap: usize) -> bool {
+    if v.len() >= cap || v.iter().any(|x| x == &s) {
+        return false;
+    }
+    v.push(s);
+    true
+}
+
+#[inline]
+fn owners_remove(v: &mut SmallOwners, s: &str) -> bool {
+    if let Some(pos) = v.iter().position(|x| x == s) {
+        v.swap_remove(pos);
+        true
+    } else {
+        false
+    }
+}
 
 #[inline]
 fn host_shard(host: &str) -> usize {
@@ -239,8 +266,8 @@ struct SlotStats {
     n_ids: usize,
     n_single: usize,
     n_multi: usize,
-    id_owners_2xx: LruCache<String, AHashSet<String>, RandomState>,
-    raw_2xx_principals: LruCache<String, AHashSet<String>, RandomState>,
+    id_owners_2xx: LruCache<String, SmallOwners, RandomState>,
+    raw_2xx_principals: LruCache<String, SmallOwners, RandomState>,
 }
 
 impl SlotStats {
@@ -269,13 +296,13 @@ impl SlotStats {
 struct HostCapShard {
     stats: LruCache<String, SlotStats, RandomState>,
     session_caps: LruCache<(String, String), LruCache<String, (), RandomState>, RandomState>,
-    id_owners: LruCache<(String, String), AHashSet<String>, RandomState>,
+    id_owners: LruCache<(String, String), SmallOwners, RandomState>,
     recent_response_tokens: LruCache<String, LruCache<String, (String, String, f64), RandomState>, RandomState>,
-    token_issuers: LruCache<String, AHashMap<(String, String), AHashSet<String>>, RandomState>,
+    token_issuers: LruCache<String, AHashMap<(String, String), SmallOwners>, RandomState>,
     host_token_freq: LruCache<String, u64, RandomState>,
     flow_edges: LruCache<(String, String), AHashSet<String>, RandomState>,
     edge_confirmations: LruCache<(String, String, String), u64, RandomState>,
-    families_with_flows: AHashSet<String>,
+    families_with_flows: LruCache<String, (), RandomState>,
     unseen_window: LruCache<(String, String), VecDeque<(f64, String)>, RandomState>,
     error_window: LruCache<(String, String), VecDeque<(f64, String, i32)>, RandomState>,
     success_window: LruCache<(String, String), VecDeque<(f64, String)>, RandomState>,
@@ -306,7 +333,7 @@ impl HostCapShard {
             host_token_freq: LruCache::with_hasher(s6_cap, RandomState::new()),
             flow_edges: LruCache::with_hasher(r4_cap, RandomState::new()),
             edge_confirmations: LruCache::with_hasher(r8_cap, RandomState::new()),
-            families_with_flows: AHashSet::new(),
+            families_with_flows: LruCache::with_hasher(r_cap, RandomState::new()),
             unseen_window: LruCache::with_hasher(s_cap, RandomState::new()),
             error_window: LruCache::with_hasher(s_cap, RandomState::new()),
             success_window: LruCache::with_hasher(s_cap, RandomState::new()),
@@ -439,7 +466,7 @@ impl HostCapShard {
             }
             let st = self.stats.get_mut(family).unwrap();
             if !st.raw_2xx_principals.contains(obj_id) {
-                st.raw_2xx_principals.put(obj_id.to_string(), AHashSet::new());
+                st.raw_2xx_principals.put(obj_id.to_string(), SmallOwners::new());
             }
             let raw_snapshot: Vec<String> = st
                 .raw_2xx_principals
@@ -456,11 +483,8 @@ impl HostCapShard {
             });
             let st = self.stats.get_mut(family).unwrap();
             let raw_subs = st.raw_2xx_principals.get_mut(obj_id).unwrap();
-            if !same && raw_subs.len() < 4 {
-                raw_subs.insert(subject.to_string());
-                if is_opaque_subject(subject) {
-                    idx_opaque = true;
-                }
+            if !same && owners_insert(raw_subs, subject.to_string(), 4) && is_opaque_subject(subject) {
+                idx_opaque = true;
             }
             if raw_subs.len() >= shared_thr {
                 promote_raw = Some(raw_subs.iter().cloned().collect());
@@ -471,21 +495,19 @@ impl HostCapShard {
             if !self.opaque_owners_idx.contains(subject) {
                 self.opaque_owners_idx.put(subject.to_string(), AHashSet::new());
             }
-            self.opaque_owners_idx
-                .get_mut(subject)
-                .unwrap()
-                .insert((family.to_string(), obj_id.to_string()));
+            let oset = self.opaque_owners_idx.get_mut(subject).unwrap();
+            if oset.len() < MAX_OPAQUE_INDEX_ENTRIES {
+                oset.insert((family.to_string(), obj_id.to_string()));
+            }
         }
         if let Some(raw_all) = promote_raw {
             let ok = (family.to_string(), obj_id.to_string());
             if !self.id_owners.contains(&ok) {
-                self.id_owners.put(ok.clone(), AHashSet::new());
+                self.id_owners.put(ok.clone(), SmallOwners::new());
             }
             let owners = self.id_owners.get_mut(&ok).unwrap();
             for s in raw_all {
-                if owners.len() < 4 {
-                    owners.insert(s);
-                }
+                owners_insert(owners, s, 4);
             }
         }
         if !verified_ok {
@@ -502,7 +524,7 @@ impl HostCapShard {
         let st = self.stats.get_mut(family).unwrap();
         let mut added_opaque = false;
         if !st.id_owners_2xx.contains(obj_id) {
-            if let Some((_, evicted)) = st.id_owners_2xx.push(obj_id.to_string(), AHashSet::new()) {
+            if let Some((_, evicted)) = st.id_owners_2xx.push(obj_id.to_string(), SmallOwners::new()) {
                 st.n_ids = st.n_ids.saturating_sub(1);
                 if evicted.len() == 1 {
                     st.n_single = st.n_single.saturating_sub(1);
@@ -514,11 +536,8 @@ impl HostCapShard {
         }
         let subs = st.id_owners_2xx.get_mut(obj_id).unwrap();
         let old_n = subs.len();
-        if !same_2xx && subs.len() < 4 {
-            subs.insert(subject.to_string());
-            if is_opaque_subject(subject) {
-                added_opaque = true;
-            }
+        if !same_2xx && owners_insert(subs, subject.to_string(), 4) && is_opaque_subject(subject) {
+            added_opaque = true;
         }
         let new_n = subs.len();
         if old_n == 0 && new_n == 1 {
@@ -531,10 +550,10 @@ impl HostCapShard {
             if !self.opaque_owners_idx.contains(subject) {
                 self.opaque_owners_idx.put(subject.to_string(), AHashSet::new());
             }
-            self.opaque_owners_idx
-                .get_mut(subject)
-                .unwrap()
-                .insert((family.to_string(), obj_id.to_string()));
+            let oset = self.opaque_owners_idx.get_mut(subject).unwrap();
+            if oset.len() < MAX_OPAQUE_INDEX_ENTRIES {
+                oset.insert((family.to_string(), obj_id.to_string()));
+            }
         }
     }
 
@@ -564,25 +583,26 @@ impl HostCapShard {
 
         let ok = (family.to_string(), obj_id.to_string());
         if !self.id_owners.contains(&ok) {
-            self.id_owners.put(ok.clone(), AHashSet::new());
+            self.id_owners.put(ok.clone(), SmallOwners::new());
         }
         let owners = self.id_owners.get_mut(&ok).unwrap();
-        if owners.len() < 4 {
-            owners.insert(subject.to_string());
-        }
+        owners_insert(owners, subject.to_string(), 4);
 
         if is_opaque_subject(subject) {
             if !self.opaque_caps_idx.contains(subject) {
                 self.opaque_caps_idx.put(subject.to_string(), AHashSet::new());
             }
-            self.opaque_caps_idx.get_mut(subject).unwrap().insert(family.to_string());
+            let cset = self.opaque_caps_idx.get_mut(subject).unwrap();
+            if cset.len() < MAX_OPAQUE_CAPS_INDEX_ENTRIES {
+                cset.insert(family.to_string());
+            }
             if !self.opaque_owners_idx.contains(subject) {
                 self.opaque_owners_idx.put(subject.to_string(), AHashSet::new());
             }
-            self.opaque_owners_idx
-                .get_mut(subject)
-                .unwrap()
-                .insert((family.to_string(), obj_id.to_string()));
+            let oset = self.opaque_owners_idx.get_mut(subject).unwrap();
+            if oset.len() < MAX_OPAQUE_INDEX_ENTRIES {
+                oset.insert((family.to_string(), obj_id.to_string()));
+            }
         }
 
         self.record_slot_owner_2xx(
@@ -595,7 +615,7 @@ impl HostCapShard {
             max_ids_per_route,
             shared_thr,
         );
-        self.families_with_flows.insert(family.to_string());
+        self.families_with_flows.put(family.to_string(), ());
         is_new
     }
 
@@ -625,22 +645,24 @@ impl HostCapShard {
             self.token_issuers.put(token_val.to_string(), AHashMap::new());
         }
         let pmap = self.token_issuers.get_mut(token_val).unwrap();
-        let subs = pmap
-            .entry((producer_route.to_string(), struct_path.to_string()))
-            .or_default();
-        if subs.len() < 4 {
-            subs.insert(subject.to_string());
+        let pk = (producer_route.to_string(), struct_path.to_string());
+        if pmap.contains_key(&pk) || pmap.len() < MAX_TOKEN_PRODUCERS {
+            let subs = pmap.entry(pk).or_default();
+            owners_insert(subs, subject.to_string(), 4);
         }
 
         if is_opaque_subject(subject) {
             if !self.opaque_issuers_idx.contains(subject) {
                 self.opaque_issuers_idx.put(subject.to_string(), AHashSet::new());
             }
-            self.opaque_issuers_idx.get_mut(subject).unwrap().insert((
-                token_val.to_string(),
-                producer_route.to_string(),
-                struct_path.to_string(),
-            ));
+            let iset = self.opaque_issuers_idx.get_mut(subject).unwrap();
+            if iset.len() < MAX_OPAQUE_INDEX_ENTRIES {
+                iset.insert((
+                    token_val.to_string(),
+                    producer_route.to_string(),
+                    struct_path.to_string(),
+                ));
+            }
         }
     }
 
@@ -717,7 +739,10 @@ impl HostCapShard {
             if !self.flow_edges.contains(&fk) {
                 self.flow_edges.put(fk.clone(), AHashSet::new());
             }
-            self.flow_edges.get_mut(&fk).unwrap().insert(family.to_string());
+            let fset = self.flow_edges.get_mut(&fk).unwrap();
+            if fset.len() < MAX_FLOW_EDGE_TARGETS {
+                fset.insert(family.to_string());
+            }
 
             let ec_key = (producer_route.clone(), struct_path.clone(), family.to_string());
             let cnt = self.edge_confirmations.get(&ec_key).copied().unwrap_or(0) + 1;
@@ -843,15 +868,15 @@ impl HostCapShard {
         if let Some(okeys) = self.opaque_owners_idx.pop(old_opq) {
             for (fam, oid) in okeys {
                 if let Some(owners) = self.id_owners.get_mut(&(fam.clone(), oid.clone())) {
-                    if owners.remove(old_opq) && owners.len() < 4 {
-                        owners.insert(eph_subj.to_string());
+                    if owners_remove(owners, old_opq) {
+                        owners_insert(owners, eph_subj.to_string(), 4);
                     }
                 }
                 if let Some(st) = self.stats.get_mut(&fam) {
                     if let Some(subs) = st.id_owners_2xx.get_mut(&oid) {
                         let old_n = subs.len();
-                        if subs.remove(old_opq) && subs.len() < 4 {
-                            subs.insert(eph_subj.to_string());
+                        if owners_remove(subs, old_opq) {
+                            owners_insert(subs, eph_subj.to_string(), 4);
                         }
                         if old_n >= 2 && subs.len() == 1 {
                             st.n_multi = st.n_multi.saturating_sub(1);
@@ -859,8 +884,8 @@ impl HostCapShard {
                         }
                     }
                     if let Some(rsubs) = st.raw_2xx_principals.get_mut(&oid) {
-                        if rsubs.remove(old_opq) && rsubs.len() < 4 {
-                            rsubs.insert(eph_subj.to_string());
+                        if owners_remove(rsubs, old_opq) {
+                            owners_insert(rsubs, eph_subj.to_string(), 4);
                         }
                     }
                 }
@@ -881,8 +906,8 @@ impl HostCapShard {
             for (tok, p_rt, spath) in ikeys {
                 if let Some(pmap) = self.token_issuers.get_mut(&tok) {
                     if let Some(subs) = pmap.get_mut(&(p_rt, spath)) {
-                        if subs.remove(old_opq) && subs.len() < 4 {
-                            subs.insert(eph_subj.to_string());
+                        if owners_remove(subs, old_opq) {
+                            owners_insert(subs, eph_subj.to_string(), 4);
                         }
                     }
                 }
@@ -1122,8 +1147,8 @@ impl CapabilityTracker {
                 .to_string()
         };
 
-        let max_sessions = u_opt("max_sessions", 20_000);
-        let max_routes = u_opt("max_routes", 2_000);
+        let max_sessions = u_opt("max_sessions", 8_192);
+        let max_routes = u_opt("max_routes", 1_024);
         let scorer = s_opt("scorer", "bayesian").to_ascii_lowercase();
         let gbdt_path = map
             .and_then(|m| m.get(serde_yaml::Value::String("gbdt_model_path".into())))
@@ -1146,8 +1171,8 @@ impl CapabilityTracker {
 
         Self {
             enabled: AtomicBool::new(b_opt("enabled", true)),
-            max_ids_per_session: u_opt("max_ids_per_session", 512),
-            max_ids_per_route: u_opt("max_ids_per_route", 4_096),
+            max_ids_per_session: u_opt("max_ids_per_session", 256),
+            max_ids_per_route: u_opt("max_ids_per_route", 512),
             min_route_exclusivity: f_opt("min_route_exclusivity", 0.72),
             min_route_samples: u_opt("min_route_samples", 3),
             unseen_enum_window_sec: f_opt("unseen_enum_window_sec", 300.0),
@@ -1529,7 +1554,9 @@ impl CapabilityTracker {
                     sh.cross_owner_victims.put(wk.clone(), AHashSet::new());
                 }
                 let victims = sh.cross_owner_victims.get_mut(&wk).unwrap();
-                victims.insert((family.clone(), obj_id.clone()));
+                if victims.len() < MAX_CROSS_OWNER_VICTIMS {
+                    victims.insert((family.clone(), obj_id.clone()));
+                }
                 let v_len = victims.len();
                 let v_disp = v_len.max(1);
 
@@ -1603,7 +1630,7 @@ impl CapabilityTracker {
                 let cutoff = now - self.unseen_enum_window_sec;
                 let distinct_ids: Vec<String> = {
                     if !sh.unseen_window.contains(&ek) {
-                        sh.unseen_window.put(ek.clone(), VecDeque::with_capacity(64));
+                        sh.unseen_window.put(ek.clone(), VecDeque::new());
                     }
                     let dq = sh.unseen_window.get_mut(&ek).unwrap();
                     while dq.front().map_or(false, |e| e.0 < cutoff) {
@@ -1850,7 +1877,7 @@ impl CapabilityTracker {
                     if !has_cap {
                         let ek = (wk.clone(), slot.family.clone());
                         if !sh.error_window.contains(&ek) {
-                            sh.error_window.put(ek.clone(), VecDeque::with_capacity(32));
+                            sh.error_window.put(ek.clone(), VecDeque::new());
                         }
                         let edq = sh.error_window.get_mut(&ek).unwrap();
                         if edq.len() >= 32 {
@@ -1880,7 +1907,7 @@ impl CapabilityTracker {
             let wk_s = Self::window_key(event, &subject);
             let cutoff_s = now - self.unseen_enum_window_sec;
             if !sh.host_success_window.contains(&wk_s) {
-                sh.host_success_window.put(wk_s.clone(), VecDeque::with_capacity(64));
+                sh.host_success_window.put(wk_s.clone(), VecDeque::new());
             }
             let hdq = sh.host_success_window.get_mut(&wk_s).unwrap();
             while hdq.front().map_or(false, |&t| t < cutoff_s) {
@@ -1893,7 +1920,7 @@ impl CapabilityTracker {
             for slot in &target_slots {
                 let sk = (wk_s.clone(), slot.family.clone());
                 if !sh.success_window.contains(&sk) {
-                    sh.success_window.put(sk.clone(), VecDeque::with_capacity(64));
+                    sh.success_window.put(sk.clone(), VecDeque::new());
                 }
                 let sdq = sh.success_window.get_mut(&sk).unwrap();
                 while sdq.front().map_or(false, |e| e.0 < cutoff_s) {
@@ -1976,13 +2003,11 @@ impl CapabilityTracker {
                         if has_par {
                             let ok = (slot.family.clone(), slot.obj_id.clone());
                             if !sh.id_owners.contains(&ok) {
-                                sh.id_owners.put(ok.clone(), AHashSet::new());
+                                sh.id_owners.put(ok.clone(), SmallOwners::new());
                             }
                             let owners = sh.id_owners.get_mut(&ok).unwrap();
                             for s in stable_cur {
-                                if owners.len() < 4 {
-                                    owners.insert(s);
-                                }
+                                owners_insert(owners, s, 4);
                             }
                             if let Some(vset) = sh.cross_owner_victims.get_mut(&wk) {
                                 vset.remove(&(slot.family.clone(), slot.obj_id.clone()));
@@ -2119,5 +2144,117 @@ impl CapabilityTracker {
         if granted_delta > 0 {
             self.capabilities_granted_total.fetch_add(granted_delta, Ordering::Relaxed);
         }
+    }
+
+    pub fn sweep_expired(&self, now_ts: f64) -> usize {
+        let win_cutoff = now_ts - self.unseen_enum_window_sec;
+        let flow_cutoff = now_ts - self.flow_token_ttl_sec;
+        let mut evicted = 0usize;
+
+        for shard in &self.shards {
+            let mut sh = shard.lock();
+
+            let mut empty_unseen = Vec::new();
+            for (k, dq) in sh.unseen_window.iter_mut() {
+                while dq.front().map_or(false, |e| e.0 < win_cutoff) {
+                    dq.pop_front();
+                }
+                if dq.is_empty() {
+                    empty_unseen.push(k.clone());
+                }
+            }
+            for k in empty_unseen {
+                sh.unseen_window.pop(&k);
+                evicted += 1;
+            }
+
+            let mut empty_err = Vec::new();
+            for (k, dq) in sh.error_window.iter_mut() {
+                while dq.front().map_or(false, |e| e.0 < win_cutoff) {
+                    dq.pop_front();
+                }
+                if dq.is_empty() {
+                    empty_err.push(k.clone());
+                }
+            }
+            for k in empty_err {
+                sh.error_window.pop(&k);
+                evicted += 1;
+            }
+
+            let mut empty_ok = Vec::new();
+            for (k, dq) in sh.success_window.iter_mut() {
+                while dq.front().map_or(false, |e| e.0 < win_cutoff) {
+                    dq.pop_front();
+                }
+                if dq.is_empty() {
+                    empty_ok.push(k.clone());
+                }
+            }
+            for k in empty_ok {
+                sh.success_window.pop(&k);
+                evicted += 1;
+            }
+
+            let mut empty_hok = Vec::new();
+            for (k, dq) in sh.host_success_window.iter_mut() {
+                while dq.front().map_or(false, |&t| t < win_cutoff) {
+                    dq.pop_front();
+                }
+                if dq.is_empty() {
+                    empty_hok.push(k.clone());
+                }
+            }
+            for k in empty_hok {
+                sh.host_success_window.pop(&k);
+                evicted += 1;
+            }
+
+            let mut empty_tok_subs = Vec::new();
+            for (sub, rmap) in sh.recent_response_tokens.iter_mut() {
+                let expired_toks: Vec<String> = rmap
+                    .iter()
+                    .filter(|(_, (_, _, ts))| *ts < flow_cutoff)
+                    .map(|(tok, _)| tok.clone())
+                    .collect();
+                for tok in expired_toks {
+                    rmap.pop(&tok);
+                    evicted += 1;
+                }
+                if rmap.is_empty() {
+                    empty_tok_subs.push(sub.clone());
+                }
+            }
+            for sub in empty_tok_subs {
+                sh.recent_response_tokens.pop(&sub);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    pub fn entry_count(&self) -> usize {
+        let mut total = 0usize;
+        for shard in &self.shards {
+            let sh = shard.lock();
+            total += sh.stats.len() + sh.session_caps.len() + sh.id_owners.len() + sh.opaque_owners_idx.len();
+        }
+        total
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_opaque_index_sizes(&self) -> (usize, usize) {
+        let mut max_owners = 0usize;
+        let mut max_issuers = 0usize;
+        for shard in &self.shards {
+            let sh = shard.lock();
+            for (_, s) in sh.opaque_owners_idx.iter() {
+                max_owners = max_owners.max(s.len());
+            }
+            for (_, s) in sh.opaque_issuers_idx.iter() {
+                max_issuers = max_issuers.max(s.len());
+            }
+        }
+        (max_owners, max_issuers)
     }
 }

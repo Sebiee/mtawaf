@@ -66,6 +66,10 @@ pub struct ActorProfile {
     pub entity_key: String,
     pub event_count: u64,
     pub last_ts: f64,
+    /// In-memory-only timestamp updated on any touch (including two-phase ext-proc
+    /// evaluations and responses) so idle actors can be evicted without altering
+    /// `last_ts` impossible-travel semantics.
+    pub last_seen_ts: f64,
     pub last_ip: String,
     pub last_country: String,
     pub last_lat: Option<f64>,
@@ -89,7 +93,7 @@ impl ActorProfile {
     pub fn new(entity_key: String) -> Self {
         Self {
             entity_key,
-            session_events: VecDeque::with_capacity(16),
+            session_events: VecDeque::new(),
             ..Self::default()
         }
     }
@@ -731,9 +735,15 @@ impl UebaStore {
                 .get_actor(entity_key)
                 .map(|s| ActorProfile::from_json_str(entity_key.to_string(), &s));
         }
+        let was_loaded = loaded.is_some();
         let mut prof = loaded.unwrap_or_else(|| ActorProfile::new(entity_key.to_string()));
         let res = f(&mut prof);
-        {
+        let has_state = mark_dirty
+            || was_loaded
+            || prof.event_count > 0
+            || prof.bytes_n > 0
+            || !prof.session_events.is_empty();
+        if has_state {
             let mut sh = self.actors[si].lock();
             if let Some((ev_k, ev_p)) = sh.push(entity_key.to_string(), prof) {
                 if !self.is_memory() && self.dirty_actors[si].lock().remove(&ev_k) {
@@ -840,6 +850,9 @@ impl UebaStore {
         let mut updated = false;
         {
             let mut gt = self.global_trans.write();
+            if !gt.contains_key(&h) && gt.len() >= MAX_HOST_MODELS {
+                return;
+            }
             let hmap = gt.entry(h.clone()).or_default();
             if let Some(row) = hmap.get_mut(prev_route) {
                 if let Some(c) = row.get_mut(curr_route) {
@@ -861,6 +874,51 @@ impl UebaStore {
                 .lock()
                 .insert((h, prev_route.to_string(), curr_route.to_string()));
         }
+    }
+
+    pub fn sweep_expired(&self, now_ts: f64, session_window_sec: f64, idle_ttl_sec: f64) -> usize {
+        let ses_cutoff = now_ts - session_window_sec;
+        let is_mem = self.is_memory();
+        let mut evicted = 0usize;
+        for si in 0..NUM_ACTOR_SHARDS {
+            let mut to_evict = Vec::new();
+            {
+                let mut sh = self.actors[si].lock();
+                for (k, prof) in sh.iter_mut() {
+                    while prof.session_events.front().map_or(false, |e| e.0 < ses_cutoff) {
+                        prof.session_events.pop_front();
+                    }
+                    if prof.session_events.is_empty() && prof.session_events.capacity() > 0 {
+                        prof.session_events.shrink_to_fit();
+                    }
+                    let last = prof.last_seen_ts.max(prof.last_ts);
+                    let is_idle = (last > 0.0 && (now_ts - last) > idle_ttl_sec)
+                        || (last == 0.0
+                            && prof.event_count == 0
+                            && prof.bytes_n == 0
+                            && prof.session_events.is_empty());
+                    if is_idle && (!is_mem || (prof.event_count <= 2 && prof.bytes_n <= 2)) {
+                        to_evict.push(k.clone());
+                    }
+                }
+                for k in to_evict {
+                    if let Some(ev_p) = sh.pop(&k) {
+                        if !is_mem && self.dirty_actors[si].lock().remove(&k) {
+                            self.db.enqueue(DbOp::Actor {
+                                key: k,
+                                payload: ev_p.to_json_string(),
+                            });
+                        }
+                        evicted += 1;
+                    }
+                }
+            }
+        }
+        evicted
+    }
+
+    pub fn cached_actors_count(&self) -> usize {
+        self.actors.iter().map(|s| s.lock().len()).sum()
     }
 }
 
@@ -1023,6 +1081,9 @@ impl UebaEngine {
             event.query.split('&').filter(|s| !s.is_empty()).count()
         };
         self.store.with_actor_mut(&ek, true, |prof| {
+            if event.ts > prof.last_seen_ts {
+                prof.last_seen_ts = event.ts;
+            }
             while prof.session_events.front().map_or(false, |e| e.0 < cutoff_ses) {
                 prof.session_events.pop_front();
             }
@@ -1164,6 +1225,9 @@ impl UebaEngine {
         let mut novelty_score = 0.0_f64;
 
         let ueba_score = self.store.with_actor_mut(&ek, false, |prof| {
+            if event.ts > prof.last_seen_ts {
+                prof.last_seen_ts = event.ts;
+            }
             let hm_read = hm_arc.read();
             let new_ja4 = !event.tls_ja4.is_empty() && !prof.seen_ja4s.is_empty() && !prof.seen_ja4s.contains(&event.tls_ja4);
             let has_identity = event.actor_id.as_deref().map_or(false, |s| !s.is_empty())
@@ -1642,7 +1706,9 @@ impl UebaEngine {
                 if let Some(geo) = event.geo.as_ref() {
                     if !geo.country.is_empty() {
                         prof.last_country.clone_from(&geo.country);
-                        prof.seen_countries.insert(geo.country.clone());
+                        if prof.seen_countries.len() < 64 {
+                            prof.seen_countries.insert(geo.country.clone());
+                        }
                     }
                     if let (Some(lat), Some(lon)) = (geo.lat, geo.lon) {
                         prof.last_lat = Some(lat);
@@ -1650,21 +1716,25 @@ impl UebaEngine {
                     }
                     if let Some(asn) = geo.asn {
                         prof.last_asn = Some(asn as i64);
-                        prof.seen_asns.insert(asn as i64);
+                        if prof.seen_asns.len() < 64 {
+                            prof.seen_asns.insert(asn as i64);
+                        }
                     }
                 }
                 if !event.tls_ja4.is_empty() {
                     prof.last_ja4.clone_from(&event.tls_ja4);
-                    prof.seen_ja4s.insert(event.tls_ja4.clone());
+                    if prof.seen_ja4s.len() < 64 {
+                        prof.seen_ja4s.insert(event.tls_ja4.clone());
+                    }
                 }
                 if !prof.last_route.is_empty() && event.status < 500 && dt_since_last >= 0.5 {
                     let prev_r = prof.last_route.clone();
-                    let can_insert_row = prof.transitions.contains_key(&prev_r) || prof.transitions.len() < 256;
+                    let can_insert_row = prof.transitions.contains_key(&prev_r) || prof.transitions.len() < 128;
                     if can_insert_row {
                         let row = prof.transitions.entry(prev_r.clone()).or_default();
                         if let Some(c) = row.get_mut(&route) {
                             *c += 1;
-                        } else if row.len() < 64 {
+                        } else if row.len() < 32 {
                             row.insert(route.clone(), 1);
                         }
                     }
@@ -1674,7 +1744,7 @@ impl UebaEngine {
                     prof.last_route.clone_from(&route);
                     if let Some(c) = prof.route_counts.get_mut(&route) {
                         *c += 1;
-                    } else if prof.route_counts.len() < 512 {
+                    } else if prof.route_counts.len() < 256 {
                         prof.route_counts.insert(route.clone(), 1);
                     }
                 }
@@ -1744,6 +1814,9 @@ impl UebaEngine {
         let hm_arc = self.store.get_host_model(&event.host);
         let mut reasons = Vec::new();
         let exfil_score = self.store.with_actor_mut(&ek, false, |prof| {
+            if event.ts > prof.last_seen_ts {
+                prof.last_seen_ts = event.ts;
+            }
             let mut exfil = 0.0_f64;
             if prof.bytes_n >= self.min_actor_events
                 && event.bytes_sent >= self.exfil_min_bytes as i64

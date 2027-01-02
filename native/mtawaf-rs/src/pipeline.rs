@@ -39,9 +39,40 @@ static RECON_PROBE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 const LATENCY_RING_SIZE: usize = 2048;
 const EARNED_REGULAR_SHARDS: usize = 64;
-const EARNED_REGULAR_PER_SHARD: usize = 782; // ~50,048 total
+const EARNED_REGULAR_PER_SHARD: usize = 256; // 16,384 total
+const THROTTLE_PACE_PER_SHARD: usize = 256; // 16,384 total
 const REQ_CORR_SHARDS: usize = 16;
 const REQ_CORR_PER_SHARD: usize = 256; // 4,096 total
+
+#[cfg(target_env = "gnu")]
+#[inline]
+fn trim_allocator() {
+    // Ask glibc ptmalloc2 to return free heap pages at the top of arenas to the OS.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+#[inline]
+fn trim_allocator() {}
+
+fn read_process_rss_bytes() -> u64 {
+    let Ok(txt) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            return kb * 1024;
+        }
+    }
+    0
+}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -220,14 +251,14 @@ impl MtawafPipeline {
         let burst_tracker = Arc::new(BurstAbuseTracker::new(
             cfg.burst_abuse.as_ref(),
             Arc::clone(&route_baselines),
-            100_000,
-            10_000,
+            16_384,
+            4_096,
         ));
 
         let payload_cfg = PayloadMlConfig::from_yaml(cfg.payload_ml.as_ref());
         let payload_engine = Arc::new(PayloadMlEngine::from_config(&payload_cfg, None)?);
 
-        let ueba_store = Arc::new(UebaStore::open(Arc::clone(&db), 50_000, 256));
+        let ueba_store = Arc::new(UebaStore::open(Arc::clone(&db), 8_192, 256));
         let ueba_engine = Arc::new(UebaEngine::new(Arc::clone(&ueba_store), cfg.ueba.as_ref()));
 
         let protocol_engine = Arc::new(ProtocolEnvelopeEngine::from_yaml(cfg.protocol.as_ref()));
@@ -244,12 +275,13 @@ impl MtawafPipeline {
         let summarizer = Arc::new(AsyncCampaignSummarizer::from_yaml(cfg.summarizer.as_ref()));
 
         let er_cap = NonZeroUsize::new(EARNED_REGULAR_PER_SHARD).unwrap();
+        let tp_cap = NonZeroUsize::new(THROTTLE_PACE_PER_SHARD).unwrap();
         let earned_regular: Box<[Mutex<LruCache<(String, String), [u64; 4], RandomState>>]> = (0..EARNED_REGULAR_SHARDS)
             .map(|_| Mutex::new(LruCache::with_hasher(er_cap, RandomState::new())))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let throttle_pace: Box<[Mutex<LruCache<String, (f64, f64), RandomState>>]> = (0..EARNED_REGULAR_SHARDS)
-            .map(|_| Mutex::new(LruCache::with_hasher(er_cap, RandomState::new())))
+            .map(|_| Mutex::new(LruCache::with_hasher(tp_cap, RandomState::new())))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         if !db.is_memory() {
@@ -354,8 +386,9 @@ impl MtawafPipeline {
             .parse::<IpAddr>()
             .map_or(false, |addr| nets.iter().any(|n| n.contains(&addr)));
         let mut c = self.internal_ip_cache.lock();
-        if c.len() >= 32_768 {
+        if c.len() >= 4_096 {
             c.clear();
+            c.shrink_to_fit();
         }
         c.insert(ip.to_string(), res);
         res
@@ -596,13 +629,9 @@ impl MtawafPipeline {
         cohort_score: f64,
         soft_cohort_score: f64,
         waf_body_score: f64,
-    ) -> (DecisionTier, DecisionTier, f64, Vec<Reason>, DecisionExplain, PolicyConfig) {
-        let base_cfg = self.cfg.load();
-        let eff_cfg = if base_cfg.profiles.is_empty() {
-            (**base_cfg).clone()
-        } else {
-            base_cfg.effective_for(event)
-        };
+    ) -> (DecisionTier, DecisionTier, f64, Vec<Reason>, DecisionExplain, Arc<PolicyConfig>) {
+        let base_cfg = self.cfg.load_full();
+        let eff_cfg = base_cfg.effective_for_arc(event);
         if !eff_cfg.capabilities.is_empty() {
             reasons.retain(|r| {
                 eff_cfg.capabilities.mode_or_enforce(reason_capability_key(r))
@@ -1459,7 +1488,40 @@ impl MtawafPipeline {
         Ok(())
     }
 
+    pub fn sweep_expired(&self, now_ts: f64) -> usize {
+        let mut evicted = 0usize;
+        evicted += self.burst_tracker.sweep_expired(now_ts);
+        evicted += self.cohort_engine.sweep_expired(now_ts);
+        evicted += self.active_defense.sweep_expired(now_ts);
+        evicted += self.capability_tracker.sweep_expired(now_ts);
+        evicted += self
+            .ueba_store
+            .sweep_expired(now_ts, self.ueba_engine.novel_session_window_sec, 1800.0);
+        for shard in self.throttle_pace.iter() {
+            let mut buckets = shard.lock();
+            let expired: Vec<String> = buckets
+                .iter()
+                .filter(|(_, &(_, last_ts))| (now_ts - last_ts) > 120.0)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                buckets.pop(&k);
+                evicted += 1;
+            }
+        }
+        {
+            let mut c = self.internal_ip_cache.lock();
+            c.clear();
+            c.shrink_to_fit();
+        }
+        trim_allocator();
+        evicted
+    }
+
     pub fn checkpoint(&self, now_ts: Option<f64>) {
+        if let Some(ts) = now_ts {
+            self.sweep_expired(ts);
+        }
         if !self.db.is_memory() {
             let snap = self.backtest_gate.buffer.snapshot_json(256);
             self.db.enqueue(DbOp::Kv {
@@ -1490,6 +1552,7 @@ impl MtawafPipeline {
             self.route_baselines.enqueue_dirty_to(&self.db);
             self.ueba_store.checkpoint_wal();
         }
+        trim_allocator();
     }
 
     pub fn prometheus_metrics(&self) -> String {
@@ -1581,7 +1644,16 @@ mtawaf_campaign_fingerprint_hits_total {}\n\
 mtawaf_backtest_evals_total {}\n\
 mtawaf_backtest_narrowed_total {}\n\
 mtawaf_backtest_rejected_total {}\n\
-mtawaf_summarizer_briefs_total {}\n",
+mtawaf_summarizer_briefs_total {}\n\
+# HELP mtawaf_process_rss_bytes Current process resident set size in bytes\n\
+# TYPE mtawaf_process_rss_bytes gauge\n\
+mtawaf_process_rss_bytes {}\n\
+# HELP mtawaf_state_entries In-memory entries held by stateful stores\n\
+# TYPE mtawaf_state_entries gauge\n\
+mtawaf_state_entries{{store=\"ueba_actors\"}} {}\n\
+mtawaf_state_entries{{store=\"burst_ips\"}} {}\n\
+mtawaf_state_entries{{store=\"capability\"}} {}\n\
+mtawaf_state_entries{{store=\"cohort_windows\"}} {}\n",
             esc_prom_label(&cfg.config_sha256),
             esc_prom_label(cfg.preset.as_deref().unwrap_or("none")),
             cfg.overrides_count,
@@ -1600,6 +1672,11 @@ mtawaf_summarizer_briefs_total {}\n",
             self.backtest_gate.narrowed_total.load(Ordering::Relaxed),
             self.backtest_gate.rejected_total.load(Ordering::Relaxed),
             self.summarizer.briefs_total.load(Ordering::Relaxed),
+            read_process_rss_bytes(),
+            self.ueba_store.cached_actors_count(),
+            self.burst_tracker.tracked_ips_count(),
+            self.capability_tracker.entry_count(),
+            self.cohort_engine.active_windows_count(),
         ));
         out
     }
@@ -1723,4 +1800,147 @@ pub fn event_from_json_value(v: &Value) -> RequestEvent {
         });
     }
     ev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{PolicyProfile, ProfileMode};
+
+    #[test]
+    fn capability_tracker_bounds_static_opaque_token_growth() {
+        let tracker = CapabilityTracker::new(None);
+        let base_ts = 1_760_000_000.0;
+        for i in 0..20_000usize {
+            let ev = RequestEvent {
+                ts: base_ts + i as f64 * 0.05,
+                client_ip: format!("198.51.100.{}", (i % 2) + 1),
+                method: "GET".into(),
+                host: "ws.example.org".into(),
+                path: format!("/api/mod{}/item/{}", i % 20, 100_000 + i),
+                query: format!("caseId={}&visitId={}", 200_000 + i, 300_000 + i),
+                headers: vec![
+                    ("host".into(), "ws.example.org".into()),
+                    ("authorization".into(), "Bearer static-sync-token-1234567890".into()),
+                    ("user-agent".into(), "SyncClient/1.0".into()),
+                ],
+                bearer_principal: Some("bearer:opq:0123456789abcdef".into()),
+                status: 200,
+                ..RequestEvent::default()
+            };
+            let _ = tracker.score_request(&ev);
+            tracker.observe_response(&ev, None, "", "", "");
+        }
+        // Assert all inner collections stayed bounded.
+        let (max_opaque_owners, max_opaque_issuers) = tracker.max_opaque_index_sizes();
+        assert!(max_opaque_owners <= 512, "opaque_owners_idx grew to {max_opaque_owners}");
+        assert!(max_opaque_issuers <= 512, "opaque_issuers_idx grew to {max_opaque_issuers}");
+
+        let evicted = tracker.sweep_expired(base_ts + 100_000.0);
+        assert!(evicted > 0, "expected expired capability windows/tokens to be swept");
+    }
+
+    #[test]
+    fn pipeline_sweep_expired_drains_idle_state() {
+        let mut cfg = PolicyConfig::default();
+        cfg.state_db_path = ":memory:".into();
+        let pipe = MtawafPipeline::new(cfg).expect("pipeline");
+        let base_ts = 1_760_000_000.0;
+
+        for i in 0..200usize {
+            let mut ev = RequestEvent {
+                ts: base_ts + i as f64 * 0.1,
+                client_ip: format!("203.0.113.{}", (i % 200) + 1),
+                method: "GET".into(),
+                host: "app.example.org".into(),
+                path: format!("/probe-{i}/index.php"),
+                user_agent: "Scanner/1.0".into(),
+                status: 404,
+                ..RequestEvent::default()
+            };
+            let _ = pipe.evaluate_request(&mut ev, None, 0.0);
+            let _ = pipe.observe_response(&mut ev, 404, 128, None);
+        }
+        for i in 0..50usize {
+            let mut ev = RequestEvent {
+                ts: base_ts + i as f64 * 0.1,
+                client_ip: format!("198.51.100.{}", (i % 2) + 1),
+                method: "POST".into(),
+                host: "ws.example.org".into(),
+                path: format!("/ws/service/{i}"),
+                headers: vec![
+                    ("host".into(), "ws.example.org".into()),
+                    ("cookie".into(), format!("JSESSIONID=SESS{i:016x}ABCDEF")),
+                ],
+                user_agent: "SyncClient/1.0".into(),
+                status: 200,
+                ..RequestEvent::default()
+            };
+            let _ = pipe.evaluate_request(&mut ev, None, 0.0);
+            let _ = pipe.observe_response(&mut ev, 200, 1024, None);
+        }
+        assert!(pipe.burst_tracker.tracked_ips_count() > 0);
+        assert!(pipe.cohort_engine.active_windows_count() > 0);
+        assert!(pipe.ueba_store.cached_actors_count() > 0);
+
+        let metrics = pipe.prometheus_metrics();
+        assert!(metrics.contains("mtawaf_process_rss_bytes "));
+        assert!(metrics.contains("mtawaf_state_entries{store=\"ueba_actors\"}"));
+
+        // Advance past burst/cohort/session/idle TTLs (1800s).
+        let swept = pipe.sweep_expired(base_ts + 3600.0);
+        assert!(swept > 0);
+        assert_eq!(pipe.burst_tracker.tracked_ips_count(), 0);
+        assert_eq!(pipe.cohort_engine.active_windows_count(), 0);
+        assert_eq!(pipe.ueba_store.cached_actors_count(), 0);
+    }
+
+    #[test]
+    fn policy_profile_cache_returns_shared_resolved_profile() {
+        let mut base = PolicyConfig::default();
+        base.profiles.push(PolicyProfile {
+            name: "ws-enforce".into(),
+            hosts: vec!["ws.example.org".into()],
+            routes: Vec::new(),
+            methods: Vec::new(),
+            priority: 10,
+            mode: Some(ProfileMode::Enforce),
+            preset: None,
+            capabilities: Default::default(),
+            enforce_tiers: None,
+            block_score_threshold: Some(0.77),
+            throttle_score_threshold: None,
+            step_up_score_threshold: None,
+            alert_score_threshold: None,
+            watch_score_threshold: None,
+            allow_single_ueba_block: None,
+            source: "test".into(),
+        });
+        let arc_cfg = Arc::new(base);
+        let match_ev = RequestEvent {
+            host: "ws.example.org".into(),
+            route_template: "/api/v1/items/{id}".into(),
+            method: "GET".into(),
+            ..RequestEvent::default()
+        };
+        let miss_ev = RequestEvent {
+            host: "other.example.org".into(),
+            route_template: "/api/v1/items/{id}".into(),
+            method: "GET".into(),
+            ..RequestEvent::default()
+        };
+        let eff1 = arc_cfg.effective_for_arc(&match_ev);
+        let eff2 = arc_cfg.effective_for_arc(&match_ev);
+        assert!(Arc::ptr_eq(&eff1, &eff2));
+        assert_eq!(eff1.active_profile_name, "ws-enforce");
+        assert_eq!(eff1.block_score_threshold, 0.77);
+        assert!(eff1.profiles.is_empty());
+
+        let miss = arc_cfg.effective_for_arc(&miss_ev);
+        assert!(Arc::ptr_eq(&miss, &arc_cfg));
+
+        let owned = arc_cfg.effective_for(&match_ev);
+        assert_eq!(owned.active_profile_name, "ws-enforce");
+        assert_eq!(owned.block_score_threshold, 0.77);
+    }
 }

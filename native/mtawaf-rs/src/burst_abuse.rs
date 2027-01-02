@@ -447,6 +447,9 @@ impl ActorWindow {
                 self.dec(&ev);
             }
         }
+        if self.events.is_empty() && self.events.capacity() > 16 {
+            self.events.shrink_to_fit();
+        }
     }
 
     fn append_event(&mut self, ev: WinEvent) {
@@ -618,8 +621,9 @@ impl BurstAbuseTracker {
             .as_ref()
             .map_or(false, |re| re.is_match(&route.to_ascii_lowercase()));
         let mut c = self.login_cache.lock();
-        if c.len() >= 16_384 {
+        if c.len() >= 4_096 {
             c.clear();
+            c.shrink_to_fit();
         }
         c.insert(route.to_string(), res);
         res
@@ -1173,7 +1177,7 @@ impl BurstAbuseTracker {
             let ji = hash_shard(&event.tls_ja4, NUM_ACTOR_SHARDS - 1);
             let mut jsh = self.login_by_ja4[ji].lock();
             if !jsh.contains(&event.tls_ja4) {
-                jsh.put(event.tls_ja4.clone(), VecDeque::with_capacity(64));
+                jsh.put(event.tls_ja4.clone(), VecDeque::new());
             }
             let jq = jsh.get_mut(&event.tls_ja4).unwrap();
             while jq.front().map_or(false, |e| e.0 < cutoff) {
@@ -1195,5 +1199,50 @@ impl BurstAbuseTracker {
             &is_granted_id,
             &has_family_cap,
         )
+    }
+
+    pub fn sweep_expired(&self, now_ts: f64) -> usize {
+        let cutoff = now_ts - self.long_win;
+        let mut evicted = 0usize;
+        for shard in &self.by_ip {
+            let mut sh = shard.lock();
+            let mut empty_keys = Vec::new();
+            for (k, w) in sh.iter_mut() {
+                w.evict_before(cutoff);
+                if w.events.is_empty() {
+                    empty_keys.push(k.clone());
+                }
+            }
+            for k in empty_keys {
+                sh.pop(&k);
+                evicted += 1;
+            }
+        }
+        for shard in &self.login_by_ja4 {
+            let mut sh = shard.lock();
+            let mut empty_keys = Vec::new();
+            for (k, jq) in sh.iter_mut() {
+                while jq.front().map_or(false, |e| e.0 < cutoff) {
+                    jq.pop_front();
+                }
+                if jq.is_empty() {
+                    empty_keys.push(k.clone());
+                }
+            }
+            for k in empty_keys {
+                sh.pop(&k);
+                evicted += 1;
+            }
+        }
+        {
+            let mut c = self.login_cache.lock();
+            c.clear();
+            c.shrink_to_fit();
+        }
+        evicted
+    }
+
+    pub fn tracked_ips_count(&self) -> usize {
+        self.by_ip.iter().map(|s| s.lock().len()).sum()
     }
 }

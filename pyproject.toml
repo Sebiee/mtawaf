@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mtawaf"
-version = "0.10.2"
+version = "0.10.3"
 description = "More Than A WAF: a standalone Envoy ext_proc WAF combining byte-level payload ML, protocol and static rules, body limits, burst abuse detection, capability/BOLA tracking, cohort defense and account/JA4 UEBA"
 readme = "README.md"
 license = { text = "Apache-2.0" }

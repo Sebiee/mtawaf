@@ -305,7 +305,13 @@ impl OrtSession {
             let _ = (api.set_inter_threads)(opts, 1);
             let _ = (api.set_exec_mode)(opts, ORT_SEQUENTIAL);
             let _ = (api.set_graph_opt)(opts, ORT_ENABLE_ALL);
-            if std::env::var("MTAWAF_ORT_DISABLE_ARENA").as_deref() == Ok("1") {
+            let enable_arena = std::env::var("MTAWAF_ORT_DISABLE_ARENA")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+                .unwrap_or(false)
+                || std::env::var("MTAWAF_ORT_ENABLE_ARENA")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                    .unwrap_or(false);
+            if !enable_arena {
                 let st_mp = (api.disable_mem_pattern)(opts);
                 if !st_mp.is_null() {
                     (api.release_status)(st_mp);

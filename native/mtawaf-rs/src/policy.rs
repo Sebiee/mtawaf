@@ -1,5 +1,5 @@
 use crate::schema::{ClientKind, DecisionExplain, DecisionTier, Reason, RequestEvent};
-use ahash::AHashMap;
+use ahash::{AHashMap, RandomState};
 use chrono::{DateTime, NaiveDate};
 use ipnet::IpNet;
 use lru::LruCache;
@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Deserialize an optional YAML mapping section directly into a typed `serde::Deserialize` struct.
 pub fn parse_yaml_section<T: DeserializeOwned + Default>(val: Option<&serde_yaml::Value>) -> T {
@@ -231,7 +232,7 @@ pub const CAPABILITY_KEYS: &[&str] = &[
 ];
 
 const VALID_EXCEPTION_ACTIONS: &[&str] = &["suppress_reasons", "downgrade_to_watch", "allow"];
-const PROFILE_CACHE_MAX: usize = 4096;
+const PROFILE_CACHE_MAX: usize = 2048;
 pub const DEFAULT_THROTTLE_PACE_PER_MIN: f64 = 30.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -705,7 +706,8 @@ pub struct PolicyConfig {
     /// Requests per minute a throttled client without attack evidence may still send (0 = every
     /// throttled request gets 429, as before v0.10.1).
     pub throttle_pace_per_min: f64,
-    profile_cache: Mutex<LruCache<(String, String, String), Box<PolicyConfig>>>,
+    profile_cache: Mutex<LruCache<(String, String, String), Option<usize>, RandomState>>,
+    resolved_profiles: Mutex<Vec<Option<Arc<PolicyConfig>>>>,
 }
 
 impl Clone for PolicyConfig {
@@ -743,7 +745,11 @@ impl Clone for PolicyConfig {
             watch_score_threshold: self.watch_score_threshold,
             allow_single_ueba_block: self.allow_single_ueba_block,
             throttle_pace_per_min: self.throttle_pace_per_min,
-            profile_cache: Mutex::new(LruCache::new(NonZeroUsize::new(PROFILE_CACHE_MAX).unwrap())),
+            profile_cache: Mutex::new(LruCache::with_hasher(
+                NonZeroUsize::new(PROFILE_CACHE_MAX).unwrap(),
+                RandomState::new(),
+            )),
+            resolved_profiles: Mutex::new(Vec::new()),
         }
     }
 }
@@ -783,7 +789,11 @@ impl Default for PolicyConfig {
             watch_score_threshold: 0.22,
             allow_single_ueba_block: false,
             throttle_pace_per_min: DEFAULT_THROTTLE_PACE_PER_MIN,
-            profile_cache: Mutex::new(LruCache::new(NonZeroUsize::new(PROFILE_CACHE_MAX).unwrap())),
+            profile_cache: Mutex::new(LruCache::with_hasher(
+                NonZeroUsize::new(PROFILE_CACHE_MAX).unwrap(),
+                RandomState::new(),
+            )),
+            resolved_profiles: Mutex::new(Vec::new()),
         }
     }
 }
@@ -823,10 +833,98 @@ impl PolicyConfig {
         Ok(())
     }
 
-    pub fn effective_for(&self, event: &RequestEvent) -> PolicyConfig {
-        if self.profiles.is_empty() {
-            return self.clone();
+    fn build_resolved_profile(&self, prof: &PolicyProfile) -> Arc<PolicyConfig> {
+        // Strip raw YAML ASTs & nested profiles: effective configs are only read by
+        // combine_decision/apply_exceptions, never engine constructors.
+        let mut res = PolicyConfig {
+            shadow_mode: self.shadow_mode,
+            state_db_path: String::new(),
+            internal_cidrs: Vec::new(),
+            geo: None,
+            burst_abuse: None,
+            ueba: None,
+            payload_ml: None,
+            protocol: None,
+            body_limits: None,
+            capability: None,
+            active_defense: None,
+            cohort: None,
+            backtest: None,
+            summarizer: None,
+            ext_proc: None,
+            exceptions: self.exceptions.clone(),
+            profiles: Vec::new(),
+            overrides_dir: None,
+            config_sha256: String::new(),
+            overrides_count: self.overrides_count,
+            active_profile_name: prof.name.clone(),
+            profile_mode: prof.mode,
+            enforce_tiers: self.enforce_tiers,
+            preset: self.preset.clone(),
+            capabilities: self.capabilities,
+            block_score_threshold: self.block_score_threshold,
+            throttle_score_threshold: self.throttle_score_threshold,
+            step_up_score_threshold: self.step_up_score_threshold,
+            alert_score_threshold: self.alert_score_threshold,
+            watch_score_threshold: self.watch_score_threshold,
+            allow_single_ueba_block: self.allow_single_ueba_block,
+            throttle_pace_per_min: self.throttle_pace_per_min,
+            profile_cache: Mutex::new(LruCache::with_hasher(
+                NonZeroUsize::new(1).unwrap(),
+                RandomState::new(),
+            )),
+            resolved_profiles: Mutex::new(Vec::new()),
+        };
+        if let Some(ref p_name) = prof.preset {
+            res.preset = Some(p_name.clone());
+            if let Some(pdef) = get_preset(p_name) {
+                res.capabilities.clear();
+                for &(k, v) in &pdef.capabilities {
+                    res.capabilities.insert(k, v);
+                }
+                res.block_score_threshold = prof.block_score_threshold.unwrap_or(pdef.block);
+                res.throttle_score_threshold = prof.throttle_score_threshold.unwrap_or(pdef.throttle);
+                res.step_up_score_threshold = prof.step_up_score_threshold.unwrap_or(pdef.step_up);
+                res.alert_score_threshold = prof.alert_score_threshold.unwrap_or(pdef.alert);
+                res.watch_score_threshold = prof.watch_score_threshold.unwrap_or(pdef.watch);
+                res.allow_single_ueba_block = prof
+                    .allow_single_ueba_block
+                    .unwrap_or(pdef.allow_single_ueba_block);
+            }
+        } else {
+            if let Some(v) = prof.block_score_threshold {
+                res.block_score_threshold = v;
+            }
+            if let Some(v) = prof.throttle_score_threshold {
+                res.throttle_score_threshold = v;
+            }
+            if let Some(v) = prof.step_up_score_threshold {
+                res.step_up_score_threshold = v;
+            }
+            if let Some(v) = prof.alert_score_threshold {
+                res.alert_score_threshold = v;
+            }
+            if let Some(v) = prof.watch_score_threshold {
+                res.watch_score_threshold = v;
+            }
+            if let Some(v) = prof.allow_single_ueba_block {
+                res.allow_single_ueba_block = v;
+            }
         }
+        res.capabilities.merge_from(&prof.capabilities);
+        if let Some(et) = prof.enforce_tiers {
+            res.enforce_tiers = Some(et);
+        }
+        if let Some(m) = prof.mode {
+            match m {
+                ProfileMode::Shadow => res.shadow_mode = true,
+                ProfileMode::StepUp | ProfileMode::Enforce => res.shadow_mode = false,
+            }
+        }
+        Arc::new(res)
+    }
+
+    fn match_profile_index(&self, event: &RequestEvent) -> Option<usize> {
         let ck = (
             event.host.to_ascii_lowercase(),
             event.route_template.clone(),
@@ -834,80 +932,66 @@ impl PolicyConfig {
         );
         {
             let mut cache = self.profile_cache.lock();
-            if let Some(hit) = cache.get(&ck) {
-                return (**hit).clone();
+            if let Some(&hit) = cache.get(&ck) {
+                return hit;
             }
         }
-        let mut best_prof: Option<&PolicyProfile> = None;
+        let mut best_idx: Option<usize> = None;
         let mut best_spec = (-1, -1, -1, -1);
-        for prof in &self.profiles {
+        for (idx, prof) in self.profiles.iter().enumerate() {
             if !prof.matches(&ck.0, &ck.1, &ck.2) {
                 continue;
             }
             let spec = prof.specificity_key();
             if spec > best_spec {
                 best_spec = spec;
-                best_prof = Some(prof);
+                best_idx = Some(idx);
             }
         }
-        let resolved = match best_prof {
-            None => self.clone(),
-            Some(prof) => {
-                let mut res = self.clone();
-                res.profiles.clear();
-                res.active_profile_name = prof.name.clone();
-                res.profile_mode = prof.mode;
-                if let Some(ref p_name) = prof.preset {
-                    res.preset = Some(p_name.clone());
-                    if let Some(pdef) = get_preset(p_name) {
-                        res.capabilities.clear();
-                        for &(k, v) in &pdef.capabilities {
-                            res.capabilities.insert(k, v);
-                        }
-                        res.block_score_threshold = prof.block_score_threshold.unwrap_or(pdef.block);
-                        res.throttle_score_threshold = prof.throttle_score_threshold.unwrap_or(pdef.throttle);
-                        res.step_up_score_threshold = prof.step_up_score_threshold.unwrap_or(pdef.step_up);
-                        res.alert_score_threshold = prof.alert_score_threshold.unwrap_or(pdef.alert);
-                        res.watch_score_threshold = prof.watch_score_threshold.unwrap_or(pdef.watch);
-                        res.allow_single_ueba_block = prof
-                            .allow_single_ueba_block
-                            .unwrap_or(pdef.allow_single_ueba_block);
-                    }
-                } else {
-                    if let Some(v) = prof.block_score_threshold {
-                        res.block_score_threshold = v;
-                    }
-                    if let Some(v) = prof.throttle_score_threshold {
-                        res.throttle_score_threshold = v;
-                    }
-                    if let Some(v) = prof.step_up_score_threshold {
-                        res.step_up_score_threshold = v;
-                    }
-                    if let Some(v) = prof.alert_score_threshold {
-                        res.alert_score_threshold = v;
-                    }
-                    if let Some(v) = prof.watch_score_threshold {
-                        res.watch_score_threshold = v;
-                    }
-                    if let Some(v) = prof.allow_single_ueba_block {
-                        res.allow_single_ueba_block = v;
-                    }
-                }
-                res.capabilities.merge_from(&prof.capabilities);
-                if let Some(et) = prof.enforce_tiers {
-                    res.enforce_tiers = Some(et);
-                }
-                if let Some(m) = prof.mode {
-                    match m {
-                        ProfileMode::Shadow => res.shadow_mode = true,
-                        ProfileMode::StepUp | ProfileMode::Enforce => res.shadow_mode = false,
-                    }
-                }
-                res
+        self.profile_cache.lock().put(ck, best_idx);
+        best_idx
+    }
+
+    fn get_or_build_resolved_profile(&self, idx: usize) -> Arc<PolicyConfig> {
+        let mut rp = self.resolved_profiles.lock();
+        if rp.len() < self.profiles.len() {
+            rp.resize(self.profiles.len(), None);
+        }
+        if let Some(ref existing) = rp[idx] {
+            if existing.active_profile_name == self.profiles[idx].name {
+                return Arc::clone(existing);
             }
-        };
-        self.profile_cache.lock().put(ck, Box::new(resolved.clone()));
-        resolved
+        }
+        let built = self.build_resolved_profile(&self.profiles[idx]);
+        rp[idx] = Some(Arc::clone(&built));
+        built
+    }
+
+    pub fn effective_for_arc(self: &Arc<PolicyConfig>, event: &RequestEvent) -> Arc<PolicyConfig> {
+        if self.profiles.is_empty() {
+            return Arc::clone(self);
+        }
+        match self.match_profile_index(event) {
+            None => Arc::clone(self),
+            Some(idx) => {
+                if idx < self.profiles.len() {
+                    self.get_or_build_resolved_profile(idx)
+                } else {
+                    Arc::clone(self)
+                }
+            }
+        }
+    }
+
+    pub fn effective_for(&self, event: &RequestEvent) -> PolicyConfig {
+        if self.profiles.is_empty() {
+            return self.clone();
+        }
+        match self.match_profile_index(event) {
+            None => self.clone(),
+            Some(idx) if idx < self.profiles.len() => (*self.get_or_build_resolved_profile(idx)).clone(),
+            Some(_) => self.clone(),
+        }
     }
 
     pub fn from_yaml_value(
@@ -1059,7 +1143,11 @@ impl PolicyConfig {
                 .and_then(|v| v.as_bool())
                 .unwrap_or_else(|| pdef.map_or(false, |p| p.allow_single_ueba_block)),
             throttle_pace_per_min: pf("throttle_pace_per_min", DEFAULT_THROTTLE_PACE_PER_MIN),
-            profile_cache: Mutex::new(LruCache::new(NonZeroUsize::new(PROFILE_CACHE_MAX).unwrap())),
+            profile_cache: Mutex::new(LruCache::with_hasher(
+                NonZeroUsize::new(PROFILE_CACHE_MAX).unwrap(),
+                RandomState::new(),
+            )),
+            resolved_profiles: Mutex::new(Vec::new()),
         };
         cfg.validate()?;
         Ok(cfg)

@@ -351,8 +351,8 @@ class CapabilityTracker:
         self._flow_edges: OrderedDict[tuple[str, str, str], set[str]] = OrderedDict()
         # (host, producer_route, struct_path, slot_family) -> confirmed transition count
         self._edge_confirmations: OrderedDict[tuple[str, str, str, str], int] = OrderedDict()
-        # (host, slot_family) -> has confirmed flow or direct capability grants
-        self._families_with_flows: set[tuple[str, str]] = set()
+        # (host, slot_family) -> has confirmed flow or direct capability grants (bounded LRU)
+        self._families_with_flows: OrderedDict[tuple[str, str], None] = OrderedDict()
         # (window_key, host, slot_family) -> deque[tuple[float, str]]
         self._unseen_window: OrderedDict[tuple[str, str, str], deque[tuple[float, str]]] = OrderedDict()
         # (window_key, host, slot_family) -> deque[tuple[float, str, int]]
@@ -497,7 +497,9 @@ class CapabilityTracker:
             if len(raw_subs) < 4:
                 raw_subs.add(subject)
                 if _is_opaque_subject(subject):
-                    self._opaque_owners_idx.setdefault((host, subject), set()).add((family, obj_id))
+                    oset = self._opaque_owners_idx.setdefault((host, subject), set())
+                    if len(oset) < max(self.max_ids_per_session, 256):
+                        oset.add((family, obj_id))
                     if len(self._opaque_owners_idx) > self.max_sessions:
                         self._opaque_owners_idx.popitem(last=False)
 
@@ -538,7 +540,9 @@ class CapabilityTracker:
             if len(subs) < 4:
                 subs.add(subject)
                 if _is_opaque_subject(subject):
-                    self._opaque_owners_idx.setdefault((host, subject), set()).add((family, obj_id))
+                    oset = self._opaque_owners_idx.setdefault((host, subject), set())
+                    if len(oset) < max(self.max_ids_per_session, 256):
+                        oset.add((family, obj_id))
                     if len(self._opaque_owners_idx) > self.max_sessions:
                         self._opaque_owners_idx.popitem(last=False)
         new_n = len(subs)
@@ -799,8 +803,12 @@ class CapabilityTracker:
             owners.add(subject)
 
         if _is_opaque_subject(subject):
-            self._opaque_caps_idx.setdefault((host, subject), set()).add(family)
-            self._opaque_owners_idx.setdefault((host, subject), set()).add((family, obj_id))
+            cset = self._opaque_caps_idx.setdefault((host, subject), set())
+            if len(cset) < 128:
+                cset.add(family)
+            oset = self._opaque_owners_idx.setdefault((host, subject), set())
+            if len(oset) < max(self.max_ids_per_session, 256):
+                oset.add((family, obj_id))
             if len(self._opaque_caps_idx) > self.max_sessions:
                 self._opaque_caps_idx.popitem(last=False)
             if len(self._opaque_owners_idx) > self.max_sessions:
@@ -809,7 +817,12 @@ class CapabilityTracker:
         self._record_slot_owner_2xx(host, family, obj_id, subject, verified_ok=True, tclient=tclient)
         if is_new:
             self.capabilities_granted_total += 1
-        self._families_with_flows.add((host, family))
+        fk_flow = (host, family)
+        self._families_with_flows[fk_flow] = None
+        if len(self._families_with_flows) > self.max_routes * 4:
+            self._families_with_flows.popitem(last=False)
+        else:
+            self._families_with_flows.move_to_end(fk_flow)
 
     def _record_recent_token(
         self,
@@ -844,12 +857,16 @@ class CapabilityTracker:
             self._token_issuers[tk] = pmap
         else:
             self._token_issuers.move_to_end(tk)
-        subs = pmap.setdefault((producer_route, struct_path), set())
-        if len(subs) < 4:
-            subs.add(subject)
+        pk = (producer_route, struct_path)
+        if pk in pmap or len(pmap) < 16:
+            subs = pmap.setdefault(pk, set())
+            if len(subs) < 4:
+                subs.add(subject)
 
         if _is_opaque_subject(subject):
-            self._opaque_issuers_idx.setdefault((host, subject), set()).add((token_val, producer_route, struct_path))
+            iset = self._opaque_issuers_idx.setdefault((host, subject), set())
+            if len(iset) < max(self.max_ids_per_session, 256):
+                iset.add((token_val, producer_route, struct_path))
             if len(self._opaque_issuers_idx) > self.max_sessions:
                 self._opaque_issuers_idx.popitem(last=False)
 
@@ -902,7 +919,8 @@ class CapabilityTracker:
                 self._flow_edges[fk] = targets
             else:
                 self._flow_edges.move_to_end(fk)
-            targets.add(family)
+            if len(targets) < 64:
+                targets.add(family)
             self._bump_edge_confirmation(host, producer_route, struct_path, family)
 
             self._grant_capability(subject, host, family, obj_id, tclient=tclient)
@@ -1192,7 +1210,8 @@ class CapabilityTracker:
                     self._cross_owner_victims[vk] = victims
                 else:
                     self._cross_owner_victims.move_to_end(vk)
-                victims.add((family, obj_id))
+                if len(victims) < 64:
+                    victims.add((family, obj_id))
                 v_cnt = len(victims)
 
                 self.bola_detections_total += 1

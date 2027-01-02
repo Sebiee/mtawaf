@@ -180,7 +180,7 @@ impl Default for CohortConfigSerde {
             min_pay_fail_ips: 3,
             min_surprisal_bits: 7.5,
             min_surprisal_events: 12,
-            max_cohorts: 4096,
+            max_cohorts: 1024,
             cooldown_sec: 120.0,
         }
     }
@@ -338,7 +338,7 @@ impl CohortCampaignEngine {
                 if shard.windows.len() >= self.max_cohorts_per_shard {
                     shard.windows.shift_remove_index(0);
                 }
-                shard.windows.insert(ckey.clone(), VecDeque::with_capacity(32));
+                shard.windows.insert(ckey.clone(), VecDeque::new());
             }
             let mut dq = shard.windows.shift_remove(&ckey).unwrap();
             while dq.front().map_or(false, |e| e.ts < cutoff) {
@@ -599,5 +599,41 @@ impl CohortCampaignEngine {
             ev,
         );
         (score, vec![rsn], Some(pred), desired_act, Some(snap))
+    }
+
+    pub fn sweep_expired(&self, now_ts: f64) -> usize {
+        let cutoff = now_ts - self.window_sec;
+        let mut evicted = 0usize;
+        for shard_m in &self.shards {
+            let mut shard = shard_m.lock();
+            let mut empty_keys = Vec::new();
+            for (k, dq) in shard.windows.iter_mut() {
+                while dq.front().map_or(false, |e| e.ts < cutoff) {
+                    dq.pop_front();
+                }
+                if dq.is_empty() {
+                    empty_keys.push(k.clone());
+                }
+            }
+            for k in empty_keys {
+                shard.windows.shift_remove(&k);
+                evicted += 1;
+            }
+            let expired_cd: Vec<(String, String, String)> = shard
+                .cooldowns
+                .iter()
+                .filter(|(_, (exp, _))| *exp <= now_ts)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired_cd {
+                shard.cooldowns.shift_remove(&k);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    pub fn active_windows_count(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().windows.len()).sum()
     }
 }

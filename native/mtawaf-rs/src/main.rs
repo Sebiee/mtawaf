@@ -274,9 +274,24 @@ fn main() -> Result<(), String> {
                 }
                 let _ = stx_sig.send(true);
             });
+            let sweep_handle = {
+                let pipe_s = Arc::clone(&pipe);
+                let mut rx_s = srx.clone();
+                rt.spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                                pipe_s.sweep_expired(current_unix_ts());
+                            }
+                            _ = rx_s.changed() => { break; }
+                        }
+                    }
+                })
+            };
             eprintln!("mtawaf-rs HTTP sidecar listening on http://{addr}");
             rt.block_on(run_http_server(addr, Arc::clone(&pipe), true, None, None, srx))?;
-            pipe.checkpoint(None);
+            let _ = rt.block_on(sweep_handle);
+            pipe.checkpoint(Some(current_unix_ts()));
             Ok(())
         }
         Commands::Bench {

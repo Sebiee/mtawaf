@@ -348,6 +348,14 @@ pub extern "C" fn mtawaf_rs_checkpoint(handle: *mut MtawafHandle) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn mtawaf_rs_sweep_expired(handle: *mut MtawafHandle, now_ts: f64) -> c_int {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    h.pipeline.sweep_expired(now_ts) as c_int
+}
+
+#[no_mangle]
 pub extern "C" fn mtawaf_rs_metrics(handle: *mut MtawafHandle) -> *mut c_char {
     let Some(h) = (unsafe { handle.as_ref() }) else {
         return err_json("null handle");

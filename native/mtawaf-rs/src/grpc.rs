@@ -1147,12 +1147,12 @@ fn handle_stream_msg(service: &ExtProcService, st: &mut StreamState, req: Proces
                 service.emit_finding(&dec_resp);
                 let ckpt_every = service.cfg.load().wal_checkpoint_every;
                 if ckpt_every > 0 && (r_tot % ckpt_every) == 0 {
-                    service.pipeline.checkpoint(None);
+                    service.pipeline.checkpoint(Some(current_unix_ts()));
                 }
 
                 let ad = &service.pipeline.active_defense;
                 let ad_set = ad.settings();
-                let eff_shadow = service.pipeline.current_cfg().effective_for(ev).shadow_mode;
+                let eff_shadow = service.pipeline.current_cfg().effective_for_arc(ev).shadow_mode;
                 if !obs
                     && ad_set.canary_enabled
                     && (!eff_shadow || ad_set.canary_inject_in_shadow)
@@ -1445,6 +1445,22 @@ pub async fn run_ext_proc_server(
         }
     });
 
+    // Periodic TTL eviction & allocator trim
+    let sweep_handle = {
+        let pipe_s = Arc::clone(&pipeline);
+        let mut rx_s = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                        pipe_s.sweep_expired(current_unix_ts());
+                    }
+                    _ = rx_s.changed() => { break; }
+                }
+            }
+        })
+    };
+
     // Config hot-reload watcher
     let reload_handle = if let Some(cp) = config_path {
         if cp.is_file() {
@@ -1513,6 +1529,7 @@ pub async fn run_ext_proc_server(
     }
 
     let _ = shutdown_tx.send(true);
+    let _ = sweep_handle.await;
     if let Some(h) = reload_handle {
         let _ = h.await;
     }
